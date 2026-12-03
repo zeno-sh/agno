@@ -113,3 +113,4 @@ cookbook/data_labeling/*/data/generated/
 
 # cookbook rollout exports and baselines are run artifacts, never source
 data/generated/
+deploy/agent-os-mvp/TEST_LOG.md

@@ -1,0 +1,52 @@
+# 公司私有 Skill 平台 /v1 无状态员工网关生产镜像
+# 构建上下文须为 deploy/agent-os-mvp/（由 docker-compose.prod.yml 自动指定 context: ..）
+FROM python:3.12-slim
+
+ARG PIP_INDEX_URL=""
+ARG APT_MIRROR=""
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL} \
+    AGENT_OS_CONFIG=/app/config/prod.json \
+    PYTHONPATH=/app/mvp
+
+# 安装最小化运行工具（curl 用于 /readyz 健康检查与优雅摘流运维，ca-certificates 保障 HTTPS 校验）
+RUN if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources 2>/dev/null || true; \
+    fi \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# 创建非 root 运行用户 agentos
+RUN groupadd --gid 10001 --system agentos \
+    && useradd --uid 10001 --gid agentos --system --create-home --home-dir /home/agentos --shell /usr/sbin/nologin agentos
+
+WORKDIR /app
+
+# 先安装依赖以充分利用镜像构建缓存
+COPY production/requirements-prod.txt /app/requirements-prod.txt
+RUN pip install --no-cache-dir -r /app/requirements-prod.txt
+
+# 拷贝网关运行时与内置试点技能（业务发布的私有 Skill 通过宿主机只读卷挂载到 published/）
+COPY runtime/ /app/mvp/
+COPY skills/ /app/mvp/private-skills/
+
+# 预建挂载点与配置兼容软链（同时兼容读取 config/prod.json 与 config/mvp.json）
+RUN mkdir -p /app/mvp/private-skills/published /app/config /app/data/company_v1_artifacts \
+    && ln -sfn /app/config/prod.json /app/config/mvp.json \
+    && chown -R agentos:agentos /app
+
+USER agentos
+WORKDIR /app/mvp
+
+EXPOSE 7778
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:7778/readyz"]
+
+CMD ["uvicorn", "employee:app", "--host", "0.0.0.0", "--port", "7778", "--timeout-graceful-shutdown", "120"]

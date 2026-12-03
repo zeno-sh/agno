@@ -1,0 +1,172 @@
+# 公司私有 Skill 平台（/v1 员工网关）生产级高可用部署拓扑
+# 拓扑：Nginx (7778) -> 双无状态副本 gateway-1 / gateway-2 -> PostgreSQL 18 + Redis 7 + 共享产物卷/只读 Skill 目录
+
+x-gateway-common: &gateway-common
+  build:
+    context: ..
+    dockerfile: production/Dockerfile.gateway
+    args:
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+      APT_MIRROR: ${APT_MIRROR:-}
+  image: company-v1-gateway:${GATEWAY_IMAGE_TAG:-latest}
+  restart: unless-stopped
+  stop_grace_period: 120s
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  volumes:
+    - ${PUBLISHED_SKILLS_DIR:-/opt/agent-os/mvp/private-skills/published}:/app/mvp/private-skills/published:ro
+    - artifacts:/app/data
+    - ${GATEWAY_CONFIG_FILE:-./config/prod.json}:/app/config/prod.json:ro
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7778/readyz"]
+    interval: 5s
+    timeout: 3s
+    retries: 3
+    start_period: 15s
+  networks:
+    - gateway-net
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg18-trixie
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-agentos_prod}
+      POSTGRES_USER: ${POSTGRES_USER:-agentos_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在环境变量或 .env 中设置 POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./migrations/000_init_agentos_schema.sql:/docker-entrypoint-initdb.d/000_init_agentos_schema.sql:ro
+      - ./migrations/001_company_v1_pg.sql:/docker-entrypoint-initdb.d/001_company_v1_pg.sql:ro
+      - ./migrations/002_company_v1_auth_pg.sql:/docker-entrypoint-initdb.d/002_company_v1_auth_pg.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-agentos_app} -d $${POSTGRES_DB:-agentos_prod}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - gateway-net
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      TZ: Asia/Shanghai
+    command:
+      - sh
+      - -c
+      - >
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          exec redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD";
+        else
+          exec redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction;
+        fi
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >
+          if [ -n "$$REDIS_PASSWORD" ]; then
+            REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping;
+          else
+            redis-cli ping;
+          fi | grep -q PONG
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - gateway-net
+
+  gateway-1:
+    <<: *gateway-common
+    environment:
+      INSTANCE_ID: gateway-1
+      AGENT_OS_CONFIG: /app/config/prod.json
+      TZ: Asia/Shanghai
+      # 可选：通过环境变量透传覆盖 prod.json 中的 ERP OAuth 2.0 参数与密钥（留空时回退使用配置文件值）
+      AGENTOS_ERP_BASE_URL: ${AGENTOS_ERP_BASE_URL:-}
+      AGENTOS_ERP_CLIENT_ID: ${AGENTOS_ERP_CLIENT_ID:-}
+      AGENTOS_ERP_CLIENT_SECRET: ${AGENTOS_ERP_CLIENT_SECRET:-}
+    # 仅绑定宿主机回环 127.0.0.1，供本机运维/发布工具直连 /internal/*，严禁暴露公网或内网
+    ports:
+      - "127.0.0.1:${GATEWAY_1_INTERNAL_PORT:-17781}:7778"
+
+  gateway-2:
+    <<: *gateway-common
+    environment:
+      INSTANCE_ID: gateway-2
+      AGENT_OS_CONFIG: /app/config/prod.json
+      TZ: Asia/Shanghai
+      # 可选：通过环境变量透传覆盖 prod.json 中的 ERP OAuth 2.0 参数与密钥（留空时回退使用配置文件值）
+      AGENTOS_ERP_BASE_URL: ${AGENTOS_ERP_BASE_URL:-}
+      AGENTOS_ERP_CLIENT_ID: ${AGENTOS_ERP_CLIENT_ID:-}
+      AGENTOS_ERP_CLIENT_SECRET: ${AGENTOS_ERP_CLIENT_SECRET:-}
+    ports:
+      - "127.0.0.1:${GATEWAY_2_INTERNAL_PORT:-17782}:7778"
+
+  admin:
+    image: company-v1-gateway:${GATEWAY_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AGENT_OS_CONFIG: /app/config/prod.json
+      AGENT_OS_ADMIN_ID: company-agentos-prod
+      AGENT_OS_ADMIN_NAME: 公司 AgentOS 生产控制台
+      ENABLE_BUILTIN_PILOT_SKILLS: "false"
+      TZ: Asia/Shanghai
+    command: ["uvicorn", "admin:app", "--host", "0.0.0.0", "--port", "7777"]
+    # 仅绑定宿主机回环 127.0.0.1:7777，仅允许运维通过 SSH 隧道连接 os.agno.com，严禁暴露公网
+    ports:
+      - "127.0.0.1:${ADMIN_LISTEN_PORT:-7777}:7777"
+    volumes:
+      - ../runtime/admin.py:/app/mvp/admin.py:ro
+      - ${PUBLISHED_SKILLS_DIR:-/opt/agent-os/mvp/private-skills/published}:/app/mvp/private-skills/published:ro
+      - ${GATEWAY_CONFIG_FILE:-./config/prod.json}:/app/config/prod.json:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7777/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+    networks:
+      - gateway-net
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      gateway-1:
+        condition: service_healthy
+      gateway-2:
+        condition: service_healthy
+    ports:
+      - "${GATEWAY_LISTEN_PORT:-7778}:7778"
+    volumes:
+      - ./nginx/gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:7778/readyz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    networks:
+      - gateway-net
+
+volumes:
+  pgdata:
+  redisdata:
+  artifacts:
+
+networks:
+  gateway-net:
+    driver: bridge

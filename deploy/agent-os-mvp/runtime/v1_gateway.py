@@ -2,36 +2,97 @@
 
 Exposes only the authenticated /v1 product endpoints required by the client
 plugin (me, skills, conversations, turns, SSE events with Last-Event-ID replay,
-cancel, awaiting-input hook, uploads, and artifact downloads). Internal AgentOS
-routes (/agents, /sessions) stay off the employee listener.
+cancel, awaiting-input hook, uploads, and artifact downloads), health/readiness
+probes (/health, /healthz, /readyz), and auth-gated /internal/* operational
+controls (zero-downtime skill hot reload, graceful drain, status). Internal
+AgentOS routes (/agents, /sessions) stay off the employee listener.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import inspect
 import json
 import logging
+import os
 import re
-import sqlite3
-import threading
+import socket
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+try:
+    from agno.agent import Agent, AgentFactory
+    from agno.factory import RequestContext, TrustedContext
+except ImportError:  # pragma: no cover - allows standalone import without agno
+    Agent = None  # type: ignore[assignment]
+    AgentFactory = None  # type: ignore[assignment]
+    RequestContext = None  # type: ignore[assignment]
+    TrustedContext = None  # type: ignore[assignment]
+
+from model_pool import DEFAULT_PLATFORM_MODELS, VALID_REASONING_EFFORTS
+from skill_registry import HotReloadSkillRegistry, SkillLoaderFn
+
+try:
+    from skill_loader import PROGRESS_CALLBACK as _SKILL_PROGRESS_CALLBACK
+except ImportError:  # pragma: no cover - optional when skill_loader is absent
+    _SKILL_PROGRESS_CALLBACK = None  # type: ignore[assignment]
+from v1_auth import (
+    AuthConfig,
+    AuthError,
+    EmployeeIdentity,
+    V1AuthService,
+    create_auth_session_store,
+)
+from v1_bus import TurnEventBusProtocol, create_event_bus
+from v1_store import (
+    SAFE_FILENAME_RE,
+    TERMINAL_STATUSES,
+    SqliteV1Store,
+    V1StoreProtocol,
+    create_v1_store,
+)
+
 logger = logging.getLogger(__name__)
 
-TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "timed_out"})
+# Backward-compatible export for callers importing V1Store from v1_gateway.
+V1Store = SqliteV1Store
+
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
-SAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f<>:\"|?*\\/]+")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+_INTERNAL_SKILL_POLICY_KEYS = (
+    "visibility",
+    "allowed_roles",
+    "allowedRoles",
+    "required_permissions",
+    "requiredPermissions",
+    "security",
+)
+
+DEFAULT_RUNTIME_POLICY: dict[str, Any] = {
+    "model": {
+        "mode": "allowlist",
+        "default": "glm-5.3",
+        "allowed": [m["id"] for m in DEFAULT_PLATFORM_MODELS],
+    },
+    "reasoning": {
+        "mode": "selectable",
+        "default": "low",
+        "allowed": list(VALID_REASONING_EFFORTS),
+        "expose": False,
+    },
+}
 
 # Product metadata overlays for published script agents.
 SKILL_METADATA_OVERRIDES: dict[str, dict[str, Any]] = {
@@ -40,6 +101,7 @@ SKILL_METADATA_OVERRIDES: dict[str, dict[str, Any]] = {
         "category": "通用",
         "egress": "byok_allowed",
         "attachments": None,
+        "runtime": DEFAULT_RUNTIME_POLICY,
         "input_schema": {
             "type": "object",
             "required": ["expression"],
@@ -59,6 +121,7 @@ SKILL_METADATA_OVERRIDES: dict[str, dict[str, Any]] = {
         "category": "市场",
         "egress": "byok_allowed",
         "attachments": None,
+        "runtime": DEFAULT_RUNTIME_POLICY,
         "input_schema": {
             "type": "object",
             "required": ["latitude", "longitude"],
@@ -93,6 +156,73 @@ def _sanitize_filename(raw: str) -> str:
     return (cleaned or "artifact.bin")[:180]
 
 
+_FORBIDDEN_PROGRESS_RE = re.compile(
+    r"(?i)"
+    r"(?:\b(?:select|insert|update|delete|drop|alter|create|truncate|from|where|join)\b"
+    r"|\b(?:sellfox_|dm_|maipro_|yudao_|system_dept)\w*"
+    r"|skill\.md|references/|/root/|\.py\b|\.java\b|traceback|exception"
+    r"|\b(?:audit_type|cost_troubleshoot|settlement_check|lookup_shops|shop_ids|start_at|end_at|issue_type|max_rows|localproductid)\b)"
+)
+_SAFE_ASIN_PROGRESS_RE = re.compile(r"^[A-Za-z0-9_-]{4,32}$")
+_SAFE_MONTH_PROGRESS_RE = re.compile(r"^\d{4}(?:[-/年.]\d{1,2}月?|\d{2})$")
+_ALL_SCOPE_TOKENS = frozenset({"", "全部", "全店", "整店", "所有", "all", "*", "none", "无"})
+
+
+def _sanitize_progress_detail(raw: Any) -> str | None:
+    """Sanitize a user-facing progress label, failing closed on any technical/SQL/code token."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned or len(cleaned) > 120 or not cleaned.isprintable():
+        return None
+    if _FORBIDDEN_PROGRESS_RE.search(cleaned):
+        return None
+    return cleaned
+
+
+def _describe_tool_progress(tool_name: str, tool_args: Any) -> tuple[str, str]:
+    """Map an Agno tool call into a sanitized (stage, business_detail) pair without exposing internals."""
+    name = tool_name.strip()
+    args = tool_args if isinstance(tool_args, dict) else {}
+
+    if name in ("get_skill_instructions", "get_skill_reference"):
+        return "tool", "正在查阅业务口径与排查规则"
+
+    if name == "run_amazon_finance_audit":
+        audit_type = str(args.get("audit_type") or "").strip()
+        scope_parts: list[str] = []
+        raw_month = str(args.get("month") or "").strip()
+        if raw_month and _SAFE_MONTH_PROGRESS_RE.fullmatch(raw_month):
+            scope_parts.append(raw_month)
+        raw_parent = str(args.get("parent_asin") or "").strip()
+        if (
+            raw_parent
+            and raw_parent.lower() not in _ALL_SCOPE_TOKENS
+            and _SAFE_ASIN_PROGRESS_RE.fullmatch(raw_parent)
+        ):
+            scope_parts.append(f"父 ASIN {raw_parent}")
+        scope_suffix = f"（{' · '.join(scope_parts)}）" if scope_parts else ""
+        if audit_type == "lookup_shops":
+            return "script", "正在定位目标亚马逊门店"
+        if audit_type == "cost_troubleshoot":
+            return "script", f"正在排查利润报表与成本扣减链路{scope_suffix}"
+        if audit_type == "settlement_check":
+            return "script", f"正在核对结算销量、采购与头程发货差异{scope_suffix}"
+        return "script", f"正在执行亚马逊财务只读核查{scope_suffix}"
+
+    if name == "run_mysql_readonly":
+        return "script", "正在执行公司业务数据只读查询"
+    if name == "run_profit_margin_calc":
+        return "script", "正在测算单品毛利与盈亏平衡指标"
+    if name == "calculate_expression":
+        return "script", "正在执行精确数值计算"
+    if name == "query_earthquake_catalog":
+        return "script", "正在查询目标区域地震目录数据"
+    if name.startswith("run_"):
+        return "script", "正在执行云端业务脚本"
+    return "tool", "正在调用云端业务工具"
+
+
 def _error_response(
     status_code: int,
     code: str,
@@ -100,6 +230,7 @@ def _error_response(
     *,
     retryable: bool = False,
     field: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     payload: dict[str, Any] = {
         "code": code,
@@ -109,12 +240,208 @@ def _error_response(
     }
     if field is not None:
         payload["field"] = field
-    return JSONResponse({"error": payload}, status_code=status_code)
+    return JSONResponse({"error": payload}, status_code=status_code, headers=headers)
 
 
-def _project_skill_spec(agent: Any) -> dict[str, Any]:
+def _project_runtime_policy(
+    raw_runtime: dict[str, Any] | None,
+    platform_models: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Expand a skill's runtime policy against the platform model catalog."""
+    catalog_by_id = {
+        str(m["id"]): dict(m) for m in platform_models if isinstance(m, dict) and m.get("id")
+    }
+    source = raw_runtime if isinstance(raw_runtime, dict) else DEFAULT_RUNTIME_POLICY
+
+    raw_model = source.get("model") if isinstance(source.get("model"), dict) else {}
+    model_mode = str(raw_model.get("mode", "locked"))
+    if model_mode not in ("locked", "allowlist", "platform_all"):
+        model_mode = "locked"
+    default_model = str(raw_model.get("default") or next(iter(catalog_by_id), "glm-5.3"))
+
+    if model_mode == "platform_all":
+        allowed_ids = list(catalog_by_id.keys())
+    elif model_mode == "allowlist":
+        raw_allowed = raw_model.get("allowed")
+        allowed_ids = [
+            str(item["id"] if isinstance(item, dict) else item)
+            for item in (raw_allowed if isinstance(raw_allowed, list) else [])
+        ]
+        if default_model not in allowed_ids:
+            allowed_ids.insert(0, default_model)
+    else:
+        allowed_ids = [default_model]
+
+    allowed_models: list[dict[str, Any]] = []
+    seen_models: set[str] = set()
+    for mid in allowed_ids:
+        if mid in seen_models:
+            continue
+        seen_models.add(mid)
+        meta = catalog_by_id.get(mid)
+        if meta is not None:
+            allowed_models.append({
+                "id": str(meta["id"]),
+                "label": str(meta.get("label") or meta["id"]),
+                "reasoning_efforts": [
+                    e
+                    for e in (meta.get("reasoning_efforts") or VALID_REASONING_EFFORTS)
+                    if e in VALID_REASONING_EFFORTS
+                ]
+                or list(VALID_REASONING_EFFORTS),
+            })
+        else:
+            allowed_models.append({
+                "id": mid,
+                "label": mid,
+                "reasoning_efforts": list(VALID_REASONING_EFFORTS),
+            })
+
+    if not allowed_models:
+        allowed_models = [{
+            "id": default_model,
+            "label": default_model,
+            "reasoning_efforts": list(VALID_REASONING_EFFORTS),
+        }]
+    if all(item["id"] != default_model for item in allowed_models):
+        default_model = allowed_models[0]["id"]
+
+    raw_reasoning = source.get("reasoning") if isinstance(source.get("reasoning"), dict) else {}
+    reasoning_mode = str(raw_reasoning.get("mode", "locked"))
+    if reasoning_mode not in ("locked", "selectable"):
+        reasoning_mode = "locked"
+    default_effort = str(raw_reasoning.get("default", "low"))
+    if default_effort not in VALID_REASONING_EFFORTS:
+        default_effort = "low"
+
+    if reasoning_mode == "selectable":
+        raw_efforts = raw_reasoning.get("allowed")
+        allowed_efforts = [
+            str(e)
+            for e in (raw_efforts if isinstance(raw_efforts, list) else VALID_REASONING_EFFORTS)
+            if e in VALID_REASONING_EFFORTS
+        ]
+        if default_effort not in allowed_efforts:
+            allowed_efforts.insert(0, default_effort)
+        dedup_efforts: list[str] = []
+        for eff in allowed_efforts:
+            if eff not in dedup_efforts:
+                dedup_efforts.append(eff)
+        allowed_efforts = dedup_efforts
+    else:
+        allowed_efforts = [default_effort]
+
+    expose_reasoning = bool(raw_reasoning.get("expose", False))
+    return {
+        "model": {
+            "mode": model_mode,
+            "default": default_model,
+            "allowed": allowed_models,
+        },
+        "reasoning": {
+            "mode": reasoning_mode,
+            "default": default_effort,
+            "allowed": allowed_efforts,
+            "expose": expose_reasoning,
+        },
+    }
+
+
+def resolve_turn_runtime(
+    skill_spec: dict[str, Any],
+    requested_model_id: Any,
+    requested_reasoning_effort: Any,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate and resolve ``(model_id, reasoning_effort, error_field)`` against skill policy."""
+    runtime = skill_spec.get("runtime")
+    if not isinstance(runtime, dict):
+        if requested_model_id not in (None, ""):
+            return None, None, "model_id"
+        if requested_reasoning_effort not in (None, ""):
+            return None, None, "reasoning_effort"
+        return None, None, None
+
+    model_policy = runtime.get("model") or {}
+    default_model = str(model_policy.get("default") or "glm-5.3")
+    model_mode = str(model_policy.get("mode", "locked"))
+    allowed_models = model_policy.get("allowed") or []
+    models_by_id = {
+        str(m["id"]): m for m in allowed_models if isinstance(m, dict) and m.get("id")
+    }
+
+    if requested_model_id is not None and requested_model_id != "":
+        if not isinstance(requested_model_id, str):
+            return None, None, "model_id"
+        candidate_model = requested_model_id.strip()
+        if model_mode == "locked" and candidate_model != default_model:
+            return None, None, "model_id"
+        if candidate_model not in models_by_id:
+            return None, None, "model_id"
+        chosen_model = candidate_model
+    else:
+        chosen_model = default_model
+
+    model_meta = models_by_id.get(chosen_model) or {}
+    model_supported_efforts = list(model_meta.get("reasoning_efforts") or VALID_REASONING_EFFORTS)
+
+    reasoning_policy = runtime.get("reasoning") or {}
+    reasoning_mode = str(reasoning_policy.get("mode", "locked"))
+    default_effort = str(reasoning_policy.get("default") or "low")
+    skill_efforts = list(reasoning_policy.get("allowed") or [default_effort])
+    effective_efforts = [e for e in skill_efforts if e in model_supported_efforts] or [default_effort]
+
+    if requested_reasoning_effort is not None and requested_reasoning_effort != "":
+        if not isinstance(requested_reasoning_effort, str):
+            return None, None, "reasoning_effort"
+        candidate_effort = requested_reasoning_effort.strip()
+        if reasoning_mode == "locked" and candidate_effort != default_effort:
+            return None, None, "reasoning_effort"
+        if candidate_effort not in effective_efforts:
+            return None, None, "reasoning_effort"
+        chosen_effort = candidate_effort
+    else:
+        chosen_effort = default_effort if default_effort in effective_efforts else effective_efforts[0]
+
+    return chosen_model, chosen_effort, None
+
+
+def _extract_skill_rbac_meta(source: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Extract RBAC metadata fields without exposing them in public ``/v1/skills`` responses."""
+    if not isinstance(source, Mapping):
+        return {}
+    security = source.get("security") if isinstance(source.get("security"), Mapping) else {}
+    meta: dict[str, Any] = {}
+    raw_vis = source.get("visibility")
+    if raw_vis is None:
+        raw_vis = security.get("visibility")
+    if raw_vis is not None and str(raw_vis).strip():
+        meta["visibility"] = str(raw_vis).strip()
+    raw_roles = source.get("allowed_roles", source.get("allowedRoles"))
+    if raw_roles is None:
+        raw_roles = security.get("allowed_roles", security.get("allowedRoles"))
+    if raw_roles is not None:
+        meta["allowed_roles"] = raw_roles
+    raw_perms = source.get("required_permissions", source.get("requiredPermissions"))
+    if raw_perms is None:
+        raw_perms = security.get("required_permissions", security.get("requiredPermissions"))
+    if raw_perms is not None:
+        meta["required_permissions"] = raw_perms
+    return meta
+
+
+def _public_skill_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a client-facing copy of a skill spec stripped of internal policy keys."""
+    return {k: v for k, v in spec.items() if not k.startswith("_")}
+
+
+def _project_skill_spec(
+    agent: Any,
+    *,
+    platform_models: Sequence[dict[str, Any]] = DEFAULT_PLATFORM_MODELS,
+    extra_metadata: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     agent_id = str(getattr(agent, "id", "") or getattr(agent, "name", "unknown"))
-    override = SKILL_METADATA_OVERRIDES.get(agent_id, {})
+    override = (extra_metadata or {}).get(agent_id) or SKILL_METADATA_OVERRIDES.get(agent_id, {})
     return {
         "id": agent_id,
         "version": str(override.get("version", "1.0.0")),
@@ -126,6 +453,7 @@ def _project_skill_spec(agent: Any) -> dict[str, Any]:
             "input_schema", {"type": "object", "required": [], "properties": {}}
         ),
         "attachments": override.get("attachments", None),
+        "runtime": _project_runtime_policy(override.get("runtime"), platform_models),
     }
 
 
@@ -193,503 +521,348 @@ def format_agent_prompt(
     return trimmed or "请按默认参数执行。"
 
 
-class V1Store:
-    """SQLite-backed durable store for /v1 conversations, turns, events, and artifacts."""
-
-    def __init__(self, db_path: Path, artifacts_dir: Path) -> None:
-        self.db_path = db_path
-        self.artifacts_dir = artifacts_dir
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._recover_interrupted_turns()
-
-    def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id TEXT PRIMARY KEY,
-                    employee_id TEXT NOT NULL,
-                    skill_id TEXT NOT NULL,
-                    skill_version TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_turn_status TEXT
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS turns (
-                    id TEXT PRIMARY KEY,
-                    conversation_id TEXT NOT NULL,
-                    employee_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    inputs_json TEXT NOT NULL,
-                    attachments_json TEXT NOT NULL,
-                    answer TEXT,
-                    artifacts_json TEXT NOT NULL,
-                    egress TEXT NOT NULL,
-                    pending_input_json TEXT,
-                    error_json TEXT,
-                    idempotency_key TEXT,
-                    request_fingerprint TEXT,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_turns_conv_created ON turns (conversation_id, created_at)"
-            )
-            self._conn.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_conv_idem
-                ON turns (conversation_id, idempotency_key)
-                WHERE idempotency_key IS NOT NULL
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS turn_events (
-                    turn_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    event_type TEXT NOT NULL,
-                    data_json TEXT NOT NULL,
-                    PRIMARY KEY (turn_id, seq)
-                )
-                """
-            )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    id TEXT PRIMARY KEY,
-                    employee_id TEXT NOT NULL,
-                    filename TEXT NOT NULL,
-                    mime_type TEXT NOT NULL,
-                    bytes INTEGER NOT NULL,
-                    version INTEGER NOT NULL,
-                    egress TEXT NOT NULL,
-                    storage_path TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-
-    def _recover_interrupted_turns(self) -> None:
-        """Mark any turns left active across a server restart as failed."""
-        error_json = json.dumps(
-            {
-                "code": "unavailable",
-                "message": "服务重启导致本次运行中断，请重试。",
-                "retryable": True,
-            },
-            ensure_ascii=False,
-        )
-        with self._lock, self._conn:
-            rows = self._conn.execute(
-                "SELECT id, conversation_id FROM turns WHERE status IN ('queued', 'running', 'cancel_requested')"
-            ).fetchall()
-            for row in rows:
-                self._conn.execute(
-                    "UPDATE turns SET status = 'failed', error_json = ? WHERE id = ?",
-                    (error_json, row["id"]),
-                )
-                self._conn.execute(
-                    "UPDATE conversations SET last_turn_status = 'failed' WHERE id = ?",
-                    (row["conversation_id"],),
-                )
-
-    def close(self) -> None:
-        with self._lock:
-            self._conn.close()
-
-    def _row_to_turn(self, row: sqlite3.Row) -> dict[str, Any]:
-        turn: dict[str, Any] = {
-            "id": row["id"],
-            "conversation_id": row["conversation_id"],
-            "status": row["status"],
-            "message": row["message"],
-            "inputs": json.loads(row["inputs_json"]),
-            "attachments": json.loads(row["attachments_json"]),
-            "artifacts": json.loads(row["artifacts_json"]),
-            "egress": row["egress"],
-            "created_at": row["created_at"],
-        }
-        if row["answer"] is not None:
-            turn["answer"] = row["answer"]
-        if row["pending_input_json"] is not None:
-            turn["pending_input"] = json.loads(row["pending_input_json"])
-        if row["error_json"] is not None:
-            turn["error"] = json.loads(row["error_json"])
-        return turn
-
-    def create_conversation(
-        self, employee_id: str, skill_spec: dict[str, Any]
-    ) -> dict[str, Any]:
-        conv_id = f"conv-{uuid4()}"
-        now = _utc_now_iso()
-        title = str(skill_spec["name"])
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO conversations (id, employee_id, skill_id, skill_version, title, updated_at, last_turn_status)
-                VALUES (?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (conv_id, employee_id, skill_spec["id"], skill_spec["version"], title, now),
-            )
-        return {
-            "id": conv_id,
-            "skill_id": skill_spec["id"],
-            "skill_version": skill_spec["version"],
-            "title": title,
-            "updated_at": now,
-            "turns": [],
-        }
-
-    def list_conversations(
-        self, employee_id: str, offset: int, limit: int
-    ) -> dict[str, Any]:
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT id, skill_id, skill_version, title, updated_at, last_turn_status
-                FROM conversations
-                WHERE employee_id = ?
-                ORDER BY updated_at DESC, id DESC
-                LIMIT ? OFFSET ?
-                """,
-                (employee_id, limit + 1, offset),
-            ).fetchall()
-        has_more = len(rows) > limit
-        page = rows[:limit]
-        items: list[dict[str, Any]] = []
-        for row in page:
-            item: dict[str, Any] = {
-                "id": row["id"],
-                "skill_id": row["skill_id"],
-                "skill_version": row["skill_version"],
-                "title": row["title"],
-                "updated_at": row["updated_at"],
-            }
-            if row["last_turn_status"] is not None:
-                item["last_turn_status"] = row["last_turn_status"]
-            items.append(item)
-        result: dict[str, Any] = {"conversations": items}
-        if has_more:
-            result["next_cursor"] = str(offset + limit)
-        return result
-
-    def get_conversation(
-        self, employee_id: str, conversation_id: str
-    ) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT id, skill_id, skill_version, title, updated_at, last_turn_status
-                FROM conversations
-                WHERE id = ? AND employee_id = ?
-                """,
-                (conversation_id, employee_id),
-            ).fetchone()
-            if row is None:
-                return None
-            turn_rows = self._conn.execute(
-                """
-                SELECT * FROM turns
-                WHERE conversation_id = ? AND employee_id = ?
-                ORDER BY created_at ASC, rowid ASC
-                """,
-                (conversation_id, employee_id),
-            ).fetchall()
-        conv: dict[str, Any] = {
-            "id": row["id"],
-            "skill_id": row["skill_id"],
-            "skill_version": row["skill_version"],
-            "title": row["title"],
-            "updated_at": row["updated_at"],
-            "turns": [self._row_to_turn(t) for t in turn_rows],
-        }
-        if row["last_turn_status"] is not None:
-            conv["last_turn_status"] = row["last_turn_status"]
-        return conv
-
-    def find_turn_by_idempotency(
-        self, employee_id: str, conversation_id: str, idempotency_key: str
-    ) -> tuple[dict[str, Any], str] | None:
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM turns
-                WHERE conversation_id = ? AND employee_id = ? AND idempotency_key = ?
-                """,
-                (conversation_id, employee_id, idempotency_key),
-            ).fetchone()
-        if row is None:
-            return None
-        return self._row_to_turn(row), str(row["request_fingerprint"] or "")
-
-    def create_turn(
-        self,
-        *,
-        employee_id: str,
-        conversation_id: str,
-        message: str,
-        inputs: dict[str, str | int | float],
-        attachments: list[dict[str, Any]],
-        egress: str,
-        idempotency_key: str | None,
-        request_fingerprint: str,
-        updated_title: str | None = None,
-    ) -> dict[str, Any]:
-        turn_id = f"turn-{uuid4()}"
-        now = _utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO turns (
-                    id, conversation_id, employee_id, status, message, inputs_json,
-                    attachments_json, answer, artifacts_json, egress, pending_input_json,
-                    error_json, idempotency_key, request_fingerprint, created_at
-                )
-                VALUES (?, ?, ?, 'running', ?, ?, ?, NULL, '[]', ?, NULL, NULL, ?, ?, ?)
-                """,
-                (
-                    turn_id,
-                    conversation_id,
-                    employee_id,
-                    message,
-                    json.dumps(inputs, ensure_ascii=False),
-                    json.dumps(attachments, ensure_ascii=False),
-                    egress,
-                    idempotency_key,
-                    request_fingerprint,
-                    now,
-                ),
-            )
-            if updated_title:
-                self._conn.execute(
-                    "UPDATE conversations SET updated_at = ?, last_turn_status = 'running', title = ? WHERE id = ?",
-                    (now, updated_title, conversation_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE conversations SET updated_at = ?, last_turn_status = 'running' WHERE id = ?",
-                    (now, conversation_id),
-                )
-        return {
-            "id": turn_id,
-            "conversation_id": conversation_id,
-            "status": "running",
-            "message": message,
-            "inputs": inputs,
-            "attachments": attachments,
-            "artifacts": [],
-            "egress": egress,
-            "created_at": now,
-        }
-
-    def get_turn(self, employee_id: str, turn_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM turns WHERE id = ? AND employee_id = ?",
-                (turn_id, employee_id),
-            ).fetchone()
-        return self._row_to_turn(row) if row is not None else None
-
-    def update_turn(
-        self,
-        turn_id: str,
-        *,
-        status: str,
-        answer: str | None = None,
-        artifacts: list[dict[str, Any]] | None = None,
-        error: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
-        now = _utc_now_iso()
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT * FROM turns WHERE id = ?", (turn_id,)
-            ).fetchone()
-            if row is None:
-                return None
-            next_answer = row["answer"] if answer is None else answer
-            next_artifacts_json = (
-                row["artifacts_json"]
-                if artifacts is None
-                else json.dumps(artifacts, ensure_ascii=False)
-            )
-            next_error_json = (
-                None if error is None else json.dumps(error, ensure_ascii=False)
-            )
-            self._conn.execute(
-                """
-                UPDATE turns
-                SET status = ?, answer = ?, artifacts_json = ?, error_json = ?, pending_input_json = NULL
-                WHERE id = ?
-                """,
-                (status, next_answer, next_artifacts_json, next_error_json, turn_id),
-            )
-            self._conn.execute(
-                "UPDATE conversations SET updated_at = ?, last_turn_status = ? WHERE id = ?",
-                (now, status, row["conversation_id"]),
-            )
-            updated = self._conn.execute(
-                "SELECT * FROM turns WHERE id = ?", (turn_id,)
-            ).fetchone()
-        return self._row_to_turn(updated) if updated is not None else None
-
-    def append_event(
-        self, turn_id: str, event_type: str, data: dict[str, Any]
-    ) -> int:
-        data_json = json.dumps(data, ensure_ascii=False)
-        with self._lock, self._conn:
-            row = self._conn.execute(
-                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM turn_events WHERE turn_id = ?",
-                (turn_id,),
-            ).fetchone()
-            next_seq = int(row["max_seq"]) + 1
-            self._conn.execute(
-                "INSERT INTO turn_events (turn_id, seq, event_type, data_json) VALUES (?, ?, ?, ?)",
-                (turn_id, next_seq, event_type, data_json),
-            )
-        return next_seq
-
-    def list_events_after(
-        self, turn_id: str, after_seq: int
-    ) -> list[tuple[int, str, dict[str, Any]]]:
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT seq, event_type, data_json
-                FROM turn_events
-                WHERE turn_id = ? AND seq > ?
-                ORDER BY seq ASC
-                """,
-                (turn_id, after_seq),
-            ).fetchall()
-        return [
-            (int(r["seq"]), str(r["event_type"]), json.loads(r["data_json"]))
-            for r in rows
-        ]
-
-    def save_artifact(
-        self,
-        *,
-        employee_id: str,
-        filename: str,
-        mime_type: str,
-        raw_bytes: bytes,
-        egress: str,
-        version: int = 1,
-        prefix: str = "att",
-    ) -> dict[str, Any]:
-        artifact_id = f"{prefix}-{uuid4().hex[:12]}"
-        safe_name = _sanitize_filename(filename)
-        storage_path = self.artifacts_dir / f"{artifact_id}-{safe_name}"
-        storage_path.write_bytes(raw_bytes)
-        now = _utc_now_iso()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO artifacts (id, employee_id, filename, mime_type, bytes, version, egress, storage_path, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    artifact_id,
-                    employee_id,
-                    safe_name,
-                    mime_type,
-                    len(raw_bytes),
-                    version,
-                    egress,
-                    str(storage_path),
-                    now,
-                ),
-            )
-        return {
-            "id": artifact_id,
-            "filename": safe_name,
-            "bytes": len(raw_bytes),
-            "version": version,
-            "egress": egress,
-        }
-
-    def get_artifact(
-        self, employee_id: str, artifact_id: str
-    ) -> tuple[dict[str, Any], str, Path] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM artifacts WHERE id = ? AND employee_id = ?",
-                (artifact_id, employee_id),
-            ).fetchone()
-        if row is None:
-            return None
-        meta = {
-            "id": row["id"],
-            "filename": row["filename"],
-            "bytes": int(row["bytes"]),
-            "version": int(row["version"]),
-            "egress": row["egress"],
-        }
-        return meta, str(row["mime_type"]), Path(row["storage_path"])
-
-
 class _ActiveTurnState:
-    def __init__(self) -> None:
+    def __init__(self, agent: Any | None = None) -> None:
         self.cancel_event = asyncio.Event()
-        self.subscribers: set[asyncio.Queue[tuple[int, str, dict[str, Any]]]] = set()
         self.task: asyncio.Task[None] | None = None
+        self.agent = agent
 
 
 def create_v1_app(
     *,
     agents: Sequence[Any],
-    employee_token: str,
+    employee_token: str = "",
     data_dir: Path,
     employee_id: str = "mvp-jax",
     display_name: str = "Jax",
     instantiated_at: str | None = None,
+    platform_models: Sequence[dict[str, Any]] | None = None,
+    skill_metadata: dict[str, dict[str, Any]] | None = None,
     skill_metadata_resolver: Callable[[Any], dict[str, Any]] | None = None,
+    skill_loader: SkillLoaderFn | None = None,
+    store: V1StoreProtocol | None = None,
+    store_url: str | None = None,
+    store_schema: str = "company_v1",
+    store_auto_migrate: bool = False,
+    event_bus: TurnEventBusProtocol | None = None,
+    redis_url: str | None = None,
+    instance_id: str | None = None,
+    internal_admin_token: str | None = None,
+    graceful_drain_timeout_sec: float = 90.0,
+    turn_lease_ttl_sec: int = 60,
+    lease_reap_interval_sec: float = 15.0,
+    auth_service: V1AuthService | None = None,
+    auth_config: dict[str, Any] | AuthConfig | None = None,
 ) -> FastAPI:
-    """Create the FastAPI application serving only /health and authenticated /v1/* routes."""
+    """Create the FastAPI application serving /health*, /readyz, /v1/*, and /internal/*."""
     started_at = instantiated_at or _utc_now_iso()
-    store = V1Store(data_dir / "company_v1.db", data_dir / "company_v1_artifacts")
-    resolver = skill_metadata_resolver or _project_skill_spec
-    agents_by_id: dict[str, Any] = {}
-    skills_by_id: dict[str, dict[str, Any]] = {}
-    skills_list: list[dict[str, Any]] = []
-    for agent in agents:
-        spec = resolver(agent)
-        agents_by_id[spec["id"]] = agent
-        skills_by_id[spec["id"]] = spec
-        skills_list.append(spec)
+    resolved_instance_id = (
+        (instance_id or "").strip()
+        or (os.environ.get("INSTANCE_ID") or "").strip()
+        or f"gw-{socket.gethostname()}-{os.getpid()}"
+    )
+    resolved_internal_token = (internal_admin_token or "").strip() or None
+    drain_timeout = max(1.0, float(graceful_drain_timeout_sec))
+    lease_ttl = max(10, int(turn_lease_ttl_sec))
+    reap_interval = max(1.0, float(lease_reap_interval_sec))
+
+    owns_store = store is None
+    active_store: V1StoreProtocol = (
+        store
+        if store is not None
+        else create_v1_store(
+            data_dir=Path(data_dir),
+            store_url=store_url,
+            schema=store_schema,
+            auto_migrate=store_auto_migrate,
+            instance_id=resolved_instance_id,
+        )
+    )
+
+    owns_bus = event_bus is None
+    active_bus: TurnEventBusProtocol = (
+        event_bus
+        if event_bus is not None
+        else create_event_bus(redis_url=redis_url, instance_id=resolved_instance_id)
+    )
+
+    default_auth_db = Path(data_dir) / "company_v1.db"
+    if auth_service is not None:
+        active_auth = auth_service
+        owns_auth = False
+    elif isinstance(auth_config, AuthConfig):
+        auth_session_store = None
+        owns_auth_store = False
+        if auth_config.mode in ("hybrid", "erp_oauth2"):
+            auth_session_store = create_auth_session_store(
+                {
+                    "v1_store_url": store_url or "",
+                    "v1_store_schema": store_schema,
+                    "v1_store_auto_migrate": store_auto_migrate,
+                },
+                default_auth_db,
+                token_encryption_key=auth_config.token_encryption_key,
+            )
+            owns_auth_store = True
+        active_auth = V1AuthService(auth_config, session_store=auth_session_store)
+        active_auth._owns_store = owns_auth_store
+        owns_auth = True
+    else:
+        auth_block: dict[str, Any] | None = None
+        if isinstance(auth_config, Mapping):
+            if (
+                "auth" in auth_config
+                and isinstance(auth_config["auth"], Mapping)
+                and "mode" not in auth_config
+            ):
+                auth_block = dict(auth_config["auth"])
+            else:
+                auth_block = dict(auth_config)
+        gateway_auth_cfg: dict[str, Any] = {
+            "employee_token": employee_token,
+            "employee_id": employee_id,
+            "display_name": display_name,
+            "v1_store_url": store_url or "",
+            "v1_store_schema": store_schema,
+            "v1_store_auto_migrate": store_auto_migrate,
+        }
+        if auth_block is not None:
+            gateway_auth_cfg["auth"] = auth_block
+        active_auth = V1AuthService.from_gateway_config(
+            gateway_auth_cfg,
+            default_db_path=default_auth_db,
+        )
+        owns_auth = True
+
+    catalog_models = (
+        list(platform_models) if platform_models is not None else list(DEFAULT_PLATFORM_MODELS)
+    )
+
+    def _project_spec(
+        agent: Any, extra_metadata: dict[str, dict[str, Any]] | None
+    ) -> dict[str, Any]:
+        merged_metadata: dict[str, dict[str, Any]] = {}
+        if skill_metadata:
+            merged_metadata.update(skill_metadata)
+        if extra_metadata:
+            merged_metadata.update(extra_metadata)
+        if skill_metadata_resolver is not None:
+            resolved = dict(skill_metadata_resolver(agent))
+            agent_id = str(
+                resolved.get("id")
+                or getattr(agent, "id", "")
+                or getattr(agent, "name", "unknown")
+            )
+            override = merged_metadata.get(agent_id) or SKILL_METADATA_OVERRIDES.get(agent_id, {})
+            rbac_meta = _extract_skill_rbac_meta(resolved) or _extract_skill_rbac_meta(override)
+            for internal_key in _INTERNAL_SKILL_POLICY_KEYS:
+                resolved.pop(internal_key, None)
+            if rbac_meta:
+                resolved["_access_meta"] = rbac_meta
+            return resolved
+        spec = _project_skill_spec(
+            agent,
+            platform_models=catalog_models,
+            extra_metadata=merged_metadata or None,
+        )
+        override = merged_metadata.get(spec["id"]) or SKILL_METADATA_OVERRIDES.get(spec["id"], {})
+        rbac_meta = _extract_skill_rbac_meta(override)
+        if rbac_meta:
+            spec["_access_meta"] = rbac_meta
+        return spec
+
+    effective_loader: SkillLoaderFn = (
+        skill_loader if skill_loader is not None else (lambda: ([], skill_metadata))
+    )
+    registry = HotReloadSkillRegistry(
+        static_agents=agents,
+        loader_fn=effective_loader,
+        spec_projector=_project_spec,
+    )
+
+    def _resolve_run_agent(
+        agent_or_factory: Any,
+        *,
+        model_id: str | None,
+        reasoning_effort: str | None,
+        identity: EmployeeIdentity,
+    ) -> Any:
+        if AgentFactory is not None and isinstance(agent_or_factory, AgentFactory):
+            raw_input: dict[str, Any] = {}
+            if model_id is not None:
+                raw_input["model_id"] = model_id
+            if reasoning_effort is not None:
+                raw_input["reasoning_effort"] = reasoning_effort
+            return agent_or_factory.resolve(
+                RequestContext(
+                    input=raw_input,
+                    trusted=TrustedContext(claims=identity.to_trusted_claims()),
+                ),
+                expected_type=Agent,
+            )
+        return agent_or_factory
 
     active_turns: dict[str, _ActiveTurnState] = {}
+    draining = False
 
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.v1_store = store
-
-    def _emit(turn_id: str, event_type: str, data: dict[str, Any]) -> int:
-        seq = store.append_event(turn_id, event_type, data)
-        active = active_turns.get(turn_id)
-        if active is not None:
-            for queue in list(active.subscribers):
-                queue.put_nowait((seq, event_type, data))
+    async def _emit(turn_id: str, event_type: str, data: dict[str, Any]) -> int:
+        seq = active_store.append_event(turn_id, event_type, data)
+        await active_bus.publish_event(turn_id, seq, event_type, data)
         return seq
 
-    def _check_auth(request: Request) -> JSONResponse | None:
+    async def _trigger_local_cancel(turn_id: str) -> None:
+        active = active_turns.get(turn_id)
+        if active is None:
+            return
+        active.cancel_event.set()
+        agent = active.agent
+        if agent is not None and hasattr(agent, "cancel_run"):
+            try:
+                agent.cancel_run(turn_id)
+            except Exception:
+                logger.debug("agent.cancel_run ignored for %s", turn_id)
+        if active.task is not None and not active.task.done():
+            active.task.cancel()
+
+    async def _handle_remote_skill_reload(payload: dict[str, Any]) -> None:
+        logger.info("Received cluster skill reload broadcast: %s", payload)
+        outcome = await registry.areload()
+        if outcome.ok:
+            logger.info(
+                "Replica %s hot-reloaded skill catalog to generation %d (%d skills)",
+                resolved_instance_id,
+                outcome.generation,
+                outcome.skill_count,
+            )
+        else:
+            logger.error(
+                "Replica %s failed cluster skill reload (kept generation %d): %s",
+                resolved_instance_id,
+                outcome.generation,
+                outcome.error,
+            )
+
+    async def _lease_reaper_loop(stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=reap_interval)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                reaped = active_store.reap_expired_turns()
+                for turn in reaped:
+                    tid = str(turn.get("id") or "")
+                    if not tid:
+                        continue
+                    events = active_store.list_events_after(tid, 0)
+                    if events:
+                        last_seq, last_type, last_data = events[-1]
+                        if last_type == "terminal":
+                            await active_bus.publish_event(tid, last_seq, last_type, last_data)
+            except Exception:
+                logger.exception("Lease reaper iteration failed on %s", resolved_instance_id)
+
+    @asynccontextmanager
+    async def _lifespan(fastapi_app: FastAPI):
+        nonlocal draining
+        reaper_stop = asyncio.Event()
+        await active_bus.start_listeners(
+            on_cancel=_trigger_local_cancel,
+            on_skill_reload=_handle_remote_skill_reload,
+        )
+        reaper_task = asyncio.create_task(_lease_reaper_loop(reaper_stop))
+        try:
+            yield
+        finally:
+            draining = True
+            pending_tasks = [
+                st.task
+                for st in list(active_turns.values())
+                if st.task is not None and not st.task.done()
+            ]
+            if pending_tasks:
+                logger.info(
+                    "Graceful shutdown on %s: waiting up to %.1fs for %d active turn(s)",
+                    resolved_instance_id,
+                    drain_timeout,
+                    len(pending_tasks),
+                )
+                _, still_running = await asyncio.wait(pending_tasks, timeout=drain_timeout)
+                for task in still_running:
+                    task.cancel()
+                if still_running:
+                    await asyncio.gather(*still_running, return_exceptions=True)
+
+            reaper_stop.set()
+            reaper_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reaper_task
+
+            if owns_auth:
+                await active_auth.aclose()
+            if owns_bus:
+                await active_bus.close()
+            if owns_store:
+                active_store.close()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
+    app.state.v1_store = active_store
+    app.state.v1_bus = active_bus
+    app.state.skill_registry = registry
+    app.state.instance_id = resolved_instance_id
+    app.state.auth_service = active_auth
+
+    def _auth_error_response(err: AuthError) -> JSONResponse:
+        return _error_response(
+            err.status_code,
+            err.code,
+            err.message,
+            retryable=err.retryable,
+            field=err.field,
+            headers=_NO_STORE_HEADERS,
+        )
+
+    async def _authenticate(
+        request: Request,
+    ) -> tuple[EmployeeIdentity | None, JSONResponse | None]:
         auth = request.headers.get("authorization", "")
         if not auth.startswith("Bearer "):
-            return _error_response(401, "unauthenticated", "Missing bearer token")
+            return None, _error_response(401, "unauthenticated", "Missing bearer token")
         provided = auth[7:].strip()
-        if not provided or not hmac.compare_digest(provided, employee_token):
-            return _error_response(401, "unauthenticated", "Invalid bearer token")
+        if not provided:
+            return None, _error_response(401, "unauthenticated", "Invalid bearer token")
+        try:
+            identity = await active_auth.authenticate_bearer(provided)
+        except AuthError as err:
+            return None, _error_response(
+                err.status_code,
+                err.code,
+                err.message,
+                retryable=err.retryable,
+                field=err.field,
+            )
+        if identity is None:
+            return None, _error_response(401, "unauthenticated", "Invalid bearer token")
+        return identity, None
+
+    def _check_internal_auth(request: Request) -> JSONResponse | None:
+        if resolved_internal_token is not None:
+            header_token = (request.headers.get("x-internal-token") or "").strip()
+            if not header_token:
+                auth = request.headers.get("authorization", "")
+                if auth.startswith("Bearer "):
+                    header_token = auth[7:].strip()
+            if not header_token or not hmac.compare_digest(header_token, resolved_internal_token):
+                return _error_response(403, "forbidden", "Invalid or missing internal admin token")
+            return None
+        client_host = request.client.host if request.client else ""
+        if client_host not in LOOPBACK_HOSTS:
+            return _error_response(
+                403,
+                "forbidden",
+                "Internal endpoints require internal_admin_token for non-loopback requests",
+            )
         return None
 
     async def _run_turn(
@@ -699,18 +872,72 @@ def create_v1_app(
         agent: Any,
         prompt: str,
         state: _ActiveTurnState,
+        *,
+        employee_id: str,
     ) -> None:
         answer_chunks: list[str] = []
-        last_stage: str | None = None
+        last_stage_key: tuple[str, str | None] | None = None
+        turn_finished = False
+        emit_lock = asyncio.Lock()
+        pending_progress: list[Any] = []
+        completed_tool_calls = 0
+        heartbeat_stop = asyncio.Event()
+        heartbeat_interval = max(5.0, lease_ttl / 3.0)
+        loop = asyncio.get_running_loop()
 
-        def emit_stage(stage: str) -> None:
-            nonlocal last_stage
-            if stage != last_stage:
-                last_stage = stage
-                _emit(turn_id, "stage", {"stage": stage})
+        async def _heartbeat() -> None:
+            while not heartbeat_stop.is_set():
+                try:
+                    await asyncio.wait_for(heartbeat_stop.wait(), timeout=heartbeat_interval)
+                    return
+                except asyncio.TimeoutError:
+                    active_store.renew_turn_lease(turn_id, resolved_instance_id, lease_ttl)
+
+        heartbeat_task = asyncio.create_task(_heartbeat())
+
+        async def emit_stage(stage: str, detail: str | None = None) -> None:
+            nonlocal last_stage_key
+            safe_detail = _sanitize_progress_detail(detail) if detail is not None else None
+            async with emit_lock:
+                if turn_finished:
+                    return
+                key = (stage, safe_detail)
+                if key == last_stage_key:
+                    return
+                last_stage_key = key
+                payload: dict[str, Any] = {"stage": stage}
+                if safe_detail is not None:
+                    payload["detail"] = safe_detail
+                await _emit(turn_id, "stage", payload)
+
+        async def _drain_progress() -> None:
+            if not pending_progress:
+                return
+            items = list(pending_progress)
+            pending_progress.clear()
+            for fut in items:
+                try:
+                    await asyncio.wait_for(asyncio.wrap_future(fut), timeout=0.5)
+                except Exception:
+                    pass
+
+        def _on_script_progress(stage: str, detail: str) -> None:
+            if turn_finished or state.cancel_event.is_set():
+                return
+            try:
+                fut = asyncio.run_coroutine_threadsafe(emit_stage(stage, detail), loop)
+                pending_progress.append(fut)
+            except RuntimeError:
+                pass
+
+        progress_token = (
+            _SKILL_PROGRESS_CALLBACK.set(_on_script_progress)
+            if _SKILL_PROGRESS_CALLBACK is not None
+            else None
+        )
 
         try:
-            emit_stage("model")
+            await emit_stage("model", "正在理解需求并规划处理步骤")
             stream_result = agent.arun(
                 prompt,
                 stream=True,
@@ -725,25 +952,48 @@ def create_v1_app(
 
             final_fallback_content: str | None = None
             async for ev in stream_result:
-                if state.cancel_event.is_set():
+                if state.cancel_event.is_set() or await active_bus.is_cancel_requested(turn_id):
+                    state.cancel_event.set()
                     break
                 ev_type = str(getattr(ev, "event", "") or "")
-                if ev_type in ("RunStarted", "ModelRequestStarted", "ReasoningStarted"):
-                    emit_stage("model")
+                if ev_type == "RunStarted":
+                    await emit_stage("model", "正在理解需求并规划处理步骤")
+                elif ev_type == "ModelRequestStarted":
+                    if completed_tool_calls > 0:
+                        await emit_stage("model", "正在结合核查数据整理业务结论")
+                    else:
+                        await emit_stage("model", "正在理解需求并规划处理步骤")
+                elif ev_type == "ReasoningStarted":
+                    if completed_tool_calls > 0:
+                        await emit_stage("model", "正在结合核查数据整理业务结论")
+                    else:
+                        await emit_stage("model", "正在分析问题与核查方向")
                 elif ev_type == "ToolCallStarted":
-                    emit_stage("tool")
+                    tool_obj = getattr(ev, "tool", None)
+                    tool_name = str(getattr(tool_obj, "tool_name", "") or "")
+                    tool_args = getattr(tool_obj, "tool_args", None)
+                    stage, detail = _describe_tool_progress(tool_name, tool_args)
+                    await emit_stage(stage, detail)
+                elif ev_type == "ToolCallCompleted":
+                    await _drain_progress()
+                    completed_tool_calls += 1
+                    await emit_stage("model", "已完成本步核查，正在分析查询结果")
                 elif ev_type == "RunContent":
                     chunk = getattr(ev, "content", None)
                     if isinstance(chunk, str) and chunk:
                         answer_chunks.append(chunk)
-                        _emit(turn_id, "delta", {"text": chunk})
+                        await _emit(turn_id, "delta", {"text": chunk})
                 elif ev_type == "RunCompleted":
                     content = getattr(ev, "content", None)
                     if isinstance(content, str) and content:
                         final_fallback_content = content
                 elif ev_type == "RunError":
-                    logger.warning("Agent run error on turn %s: %s", turn_id, getattr(ev, "content", ""))
-                    failed = store.update_turn(
+                    logger.warning(
+                        "Agent run error on turn %s: %s", turn_id, getattr(ev, "content", "")
+                    )
+                    await _drain_progress()
+                    turn_finished = True
+                    failed = active_store.update_turn(
                         turn_id,
                         status="failed",
                         error={
@@ -753,34 +1003,38 @@ def create_v1_app(
                         },
                     )
                     if failed is not None:
-                        _emit(turn_id, "terminal", {"turn": failed})
+                        await _emit(turn_id, "terminal", {"turn": failed})
                     return
 
+            await _drain_progress()
+            turn_finished = True
             if state.cancel_event.is_set():
-                cancelled = store.update_turn(turn_id, status="cancelled")
+                cancelled = active_store.update_turn(turn_id, status="cancelled")
                 if cancelled is not None:
-                    _emit(turn_id, "terminal", {"turn": cancelled})
+                    await _emit(turn_id, "terminal", {"turn": cancelled})
                 return
 
             full_answer = "".join(answer_chunks)
             if not full_answer and final_fallback_content:
                 full_answer = final_fallback_content
-                _emit(turn_id, "delta", {"text": full_answer})
+                await _emit(turn_id, "delta", {"text": full_answer})
 
-            succeeded = store.update_turn(
+            succeeded = active_store.update_turn(
                 turn_id,
                 status="succeeded",
                 answer=full_answer,
             )
             if succeeded is not None:
-                _emit(turn_id, "terminal", {"turn": succeeded})
+                await _emit(turn_id, "terminal", {"turn": succeeded})
         except asyncio.CancelledError:
-            cancelled = store.update_turn(turn_id, status="cancelled")
+            turn_finished = True
+            cancelled = active_store.update_turn(turn_id, status="cancelled")
             if cancelled is not None:
-                _emit(turn_id, "terminal", {"turn": cancelled})
+                await _emit(turn_id, "terminal", {"turn": cancelled})
         except Exception:
+            turn_finished = True
             logger.exception("Unhandled error during cloud turn %s", turn_id)
-            failed = store.update_turn(
+            failed = active_store.update_turn(
                 turn_id,
                 status="failed",
                 error={
@@ -790,33 +1044,317 @@ def create_v1_app(
                 },
             )
             if failed is not None:
-                _emit(turn_id, "terminal", {"turn": failed})
+                await _emit(turn_id, "terminal", {"turn": failed})
         finally:
+            turn_finished = True
+            if progress_token is not None and _SKILL_PROGRESS_CALLBACK is not None:
+                _SKILL_PROGRESS_CALLBACK.reset(progress_token)
+            heartbeat_stop.set()
+            heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat_task
             active_turns.pop(turn_id, None)
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "instantiated_at": started_at}
+    @app.get("/healthz")
+    async def health() -> dict[str, Any]:
+        snap = registry.current()
+        return {
+            "status": "ok",
+            "instance_id": resolved_instance_id,
+            "instantiated_at": started_at,
+            "skill_generation": snap.generation,
+            "draining": draining,
+        }
+
+    @app.get("/readyz")
+    async def readyz() -> Response:
+        snap = registry.current()
+        payload = {
+            "status": "draining" if draining else "ready",
+            "draining": draining,
+            "active_turns": len(active_turns),
+            "skill_generation": snap.generation,
+            "instance_id": resolved_instance_id,
+        }
+        return JSONResponse(payload, status_code=503 if draining else 200)
+
+    @app.post("/internal/reload-skills")
+    async def internal_reload_skills(request: Request) -> Response:
+        denied = _check_internal_auth(request)
+        if denied is not None:
+            return denied
+        outcome = await registry.areload()
+        if not outcome.ok:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": outcome.error,
+                    "kept_generation": outcome.generation,
+                    "instance_id": resolved_instance_id,
+                },
+                status_code=422,
+            )
+        broadcast = await active_bus.publish_skill_reload({
+            "generation": outcome.generation,
+            "checksum": outcome.checksum,
+            "skill_count": outcome.skill_count,
+            "skills": [dict(item) for item in outcome.skills],
+            "trigger_instance_id": resolved_instance_id,
+        })
+        return JSONResponse(
+            {
+                **outcome.to_dict(),
+                "broadcast": broadcast,
+                "instance_id": resolved_instance_id,
+            },
+            status_code=200,
+        )
+
+    @app.post("/internal/drain")
+    async def internal_drain(request: Request) -> Response:
+        nonlocal draining
+        denied = _check_internal_auth(request)
+        if denied is not None:
+            return denied
+        draining = True
+        return JSONResponse(
+            {
+                "draining": True,
+                "active_turns": len(active_turns),
+                "instance_id": resolved_instance_id,
+            },
+            status_code=200,
+        )
+
+    @app.get("/internal/status")
+    async def internal_status(request: Request) -> Response:
+        denied = _check_internal_auth(request)
+        if denied is not None:
+            return denied
+        snap = registry.current()
+        return JSONResponse(
+            {
+                "instance_id": resolved_instance_id,
+                "draining": draining,
+                "active_turns": len(active_turns),
+                "skill_generation": snap.generation,
+                "skill_count": len(snap.skills_list),
+                "skill_checksum": snap.checksum,
+                "store_backend": active_store.backend_name,
+                "bus_backend": active_bus.backend_name,
+                "auth_mode": active_auth.config.mode,
+                "instantiated_at": started_at,
+            },
+            status_code=200,
+        )
+
+    @app.get("/v1/auth/config")
+    async def get_auth_config() -> Response:
+        try:
+            payload = await active_auth.get_public_auth_config()
+        except AuthError as err:
+            return _auth_error_response(err)
+        return JSONResponse(payload, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.post("/v1/auth/login")
+    async def auth_login(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+        if not isinstance(body, dict):
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+
+        tenant_id = body.get("tenant_id")
+        tenant_name = body.get("tenant_name")
+        username = body.get("username")
+        password = body.get("password")
+
+        if tenant_name is not None and not isinstance(tenant_name, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "租户名称格式无效。",
+                field="tenant_name",
+                headers=_NO_STORE_HEADERS,
+            )
+        if username is not None and not isinstance(username, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "ERP 账号格式无效。",
+                field="username",
+                headers=_NO_STORE_HEADERS,
+            )
+        if password is not None and not isinstance(password, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "ERP 密码格式无效。",
+                field="password",
+                headers=_NO_STORE_HEADERS,
+            )
+
+        try:
+            payload = await active_auth.login_password(
+                tenant_id=tenant_id,
+                tenant_name=tenant_name,
+                username=username or "",
+                password=password or "",
+            )
+        except AuthError as err:
+            return _auth_error_response(err)
+        return JSONResponse(payload, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.post("/v1/auth/sso/exchange")
+    async def auth_sso_exchange(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+        if not isinstance(body, dict):
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+
+        tenant_id = body.get("tenant_id")
+        tenant_name = body.get("tenant_name")
+        code = body.get("code")
+        redirect_uri = body.get("redirect_uri")
+        state_val = body.get("state")
+
+        if tenant_name is not None and not isinstance(tenant_name, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "租户名称格式无效。",
+                field="tenant_name",
+                headers=_NO_STORE_HEADERS,
+            )
+        if code is not None and not isinstance(code, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "SSO 授权码格式无效。",
+                field="code",
+                headers=_NO_STORE_HEADERS,
+            )
+        if redirect_uri is not None and not isinstance(redirect_uri, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "SSO 回调地址格式无效。",
+                field="redirect_uri",
+                headers=_NO_STORE_HEADERS,
+            )
+        if state_val is not None and not isinstance(state_val, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "SSO state 参数格式无效。",
+                field="state",
+                headers=_NO_STORE_HEADERS,
+            )
+
+        try:
+            payload = await active_auth.exchange_sso_code(
+                tenant_id=tenant_id,
+                tenant_name=tenant_name,
+                code=code or "",
+                redirect_uri=redirect_uri or "",
+                state=state_val,
+            )
+        except AuthError as err:
+            return _auth_error_response(err)
+        return JSONResponse(payload, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.post("/v1/auth/refresh")
+    async def auth_refresh(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+        if not isinstance(body, dict):
+            return _error_response(
+                422, "invalid_input", "Invalid JSON payload", headers=_NO_STORE_HEADERS
+            )
+
+        refresh_token = body.get("refresh_token")
+        if refresh_token is not None and not isinstance(refresh_token, str):
+            return _error_response(
+                422,
+                "invalid_input",
+                "刷新令牌格式无效。",
+                field="refresh_token",
+                headers=_NO_STORE_HEADERS,
+            )
+
+        try:
+            payload = await active_auth.refresh_session(refresh_token or "")
+        except AuthError as err:
+            return _auth_error_response(err)
+        return JSONResponse(payload, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.post("/v1/auth/logout")
+    async def auth_logout(request: Request) -> Response:
+        access_token: str | None = None
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            access_token = auth_header[7:].strip() or None
+
+        refresh_token: str | None = None
+        try:
+            raw_body = await request.body()
+            if raw_body and raw_body.strip():
+                parsed = json.loads(raw_body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("refresh_token"), str):
+                    refresh_token = parsed["refresh_token"].strip() or None
+        except Exception:
+            refresh_token = None
+
+        try:
+            payload = await active_auth.logout(
+                access_token=access_token,
+                refresh_token=refresh_token,
+            )
+        except AuthError as err:
+            return _auth_error_response(err)
+        return JSONResponse(payload, status_code=200, headers=_NO_STORE_HEADERS)
 
     @app.get("/v1/me")
     async def get_me(request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        return JSONResponse({"employee_id": employee_id, "display_name": display_name})
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        return JSONResponse(identity.to_me_dict())
 
     @app.get("/v1/skills")
     async def get_skills(request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        return JSONResponse({"skills": skills_list})
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        snap = registry.current()
+        authorized_skills = [
+            _public_skill_spec(spec)
+            for spec in snap.skills_list
+            if active_auth.is_skill_authorized(spec["id"], spec.get("_access_meta"), identity)
+        ]
+        return JSONResponse({"skills": authorized_skills})
 
     @app.get("/v1/conversations")
     async def list_conversations(request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
         cursor_raw = request.query_params.get("cursor")
         limit_raw = request.query_params.get("limit")
         try:
@@ -826,46 +1364,56 @@ def create_v1_app(
             return _error_response(422, "invalid_input", "Invalid pagination cursor or limit")
         offset = max(0, offset)
         limit = max(1, min(100, limit))
-        return JSONResponse(store.list_conversations(employee_id, offset, limit))
+        return JSONResponse(active_store.list_conversations(identity.employee_id, offset, limit))
 
     @app.post("/v1/conversations")
     async def create_conversation(request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
         try:
             body = await request.json()
         except Exception:
             body = {}
         skill_id = str(body.get("skill_id", "")).strip() if isinstance(body, dict) else ""
-        skill_spec = skills_by_id.get(skill_id)
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(skill_id)
         if skill_spec is None:
             return _error_response(404, "not_found", "Skill not found")
-        conv = store.create_conversation(employee_id, skill_spec)
+        if not active_auth.is_skill_authorized(skill_id, skill_spec.get("_access_meta"), identity):
+            return _error_response(403, "forbidden", "暂无该技能使用权限")
+        conv = active_store.create_conversation(identity.employee_id, skill_spec)
         return JSONResponse(conv, status_code=201)
 
     @app.get("/v1/conversations/{conversation_id}")
     async def get_conversation(conversation_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        conv = store.get_conversation(employee_id, conversation_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        conv = active_store.get_conversation(identity.employee_id, conversation_id)
         if conv is None:
             return _error_response(404, "not_found", "Conversation not found")
         return JSONResponse(conv)
 
     @app.post("/v1/conversations/{conversation_id}/turns")
     async def submit_turn(conversation_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        conv = store.get_conversation(employee_id, conversation_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        current_employee_id = identity.employee_id
+        conv = active_store.get_conversation(current_employee_id, conversation_id)
         if conv is None:
             return _error_response(404, "not_found", "Conversation not found")
-        skill_spec = skills_by_id.get(conv["skill_id"])
-        agent = agents_by_id.get(conv["skill_id"])
+
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(conv["skill_id"])
+        agent = snap.agents_by_id.get(conv["skill_id"])
         if skill_spec is None or agent is None:
             return _error_response(404, "not_found", "Skill not found")
+        if not active_auth.is_skill_authorized(
+            conv["skill_id"], skill_spec.get("_access_meta"), identity
+        ):
+            return _error_response(403, "forbidden", "暂无该技能使用权限")
 
         try:
             body = await request.json()
@@ -879,10 +1427,18 @@ def create_v1_app(
         inputs: dict[str, Any] = raw_inputs if isinstance(raw_inputs, dict) else {}
         raw_att_ids = body.get("attachment_ids")
         att_ids = [str(x) for x in raw_att_ids] if isinstance(raw_att_ids, list) else []
+        req_model_id = body.get("model_id")
+        req_reasoning_effort = body.get("reasoning_effort")
 
         fingerprint = hashlib.sha256(
             json.dumps(
-                {"message": message, "inputs": inputs, "attachment_ids": att_ids},
+                {
+                    "message": message,
+                    "inputs": inputs,
+                    "attachment_ids": att_ids,
+                    "model_id": req_model_id,
+                    "reasoning_effort": req_reasoning_effort,
+                },
                 sort_keys=True,
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -890,12 +1446,34 @@ def create_v1_app(
 
         idem_key = request.headers.get("idempotency-key")
         if idem_key:
-            existing = store.find_turn_by_idempotency(employee_id, conversation_id, idem_key)
+            existing = active_store.find_turn_by_idempotency(
+                current_employee_id, conversation_id, idem_key
+            )
             if existing is not None:
                 existing_turn, existing_fp = existing
                 if existing_fp == fingerprint:
                     return JSONResponse(existing_turn, status_code=200)
                 return _error_response(409, "conflict", "Idempotency key mismatch")
+
+        if draining:
+            return _error_response(
+                503,
+                "unavailable",
+                "当前服务节点正在优雅下线，请重试。",
+                retryable=True,
+                headers={"Retry-After": "2"},
+            )
+
+        resolved_model_id, resolved_effort, runtime_error_field = resolve_turn_runtime(
+            skill_spec, req_model_id, req_reasoning_effort
+        )
+        if runtime_error_field is not None:
+            return _error_response(
+                422,
+                "invalid_input",
+                "Requested model or reasoning effort is not allowed for this skill",
+                field=runtime_error_field,
+            )
 
         is_first_turn = len(conv["turns"]) == 0
         bad_field = validate_inputs(
@@ -910,7 +1488,7 @@ def create_v1_app(
             if not rule or len(att_ids) > int(rule.get("max_count", 0)):
                 return _error_response(422, "invalid_input", "Attachments not allowed for skill")
             for att_id in att_ids:
-                found = store.get_artifact(employee_id, att_id)
+                found = active_store.get_artifact(current_employee_id, att_id)
                 if found is None:
                     return _error_response(422, "invalid_input", "Attachment not found")
                 attachments_meta.append(found[0])
@@ -929,8 +1507,14 @@ def create_v1_app(
             if snippet:
                 updated_title = f"{skill_spec['name']} · {snippet[:32]}"
 
-        turn = store.create_turn(
-            employee_id=employee_id,
+        resolved_agent = _resolve_run_agent(
+            agent,
+            model_id=resolved_model_id,
+            reasoning_effort=resolved_effort,
+            identity=identity,
+        )
+        turn = active_store.create_turn(
+            employee_id=current_employee_id,
             conversation_id=conversation_id,
             message=message,
             inputs=normalized_inputs,
@@ -938,32 +1522,45 @@ def create_v1_app(
             egress=skill_spec["egress"],
             idempotency_key=idem_key,
             request_fingerprint=fingerprint,
+            model_id=resolved_model_id,
+            reasoning_effort=resolved_effort,
             updated_title=updated_title,
+            owner_instance_id=resolved_instance_id,
+            lease_ttl_sec=lease_ttl,
         )
-        state = _ActiveTurnState()
+        state = _ActiveTurnState(agent=resolved_agent)
         active_turns[turn["id"]] = state
         prompt = format_agent_prompt(skill_spec, message, normalized_inputs)
         state.task = asyncio.create_task(
-            _run_turn(turn["id"], conversation_id, skill_spec, agent, prompt, state)
+            _run_turn(
+                turn["id"],
+                conversation_id,
+                skill_spec,
+                resolved_agent,
+                prompt,
+                state,
+                employee_id=current_employee_id,
+            )
         )
         return JSONResponse(turn, status_code=202)
 
     @app.get("/v1/turns/{turn_id}")
     async def get_turn(turn_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        turn = store.get_turn(employee_id, turn_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        turn = active_store.get_turn(identity.employee_id, turn_id)
         if turn is None:
             return _error_response(404, "not_found", "Turn not found")
         return JSONResponse({"turn": turn})
 
     @app.get("/v1/turns/{turn_id}/events")
     async def follow_turn_events(turn_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        turn = store.get_turn(employee_id, turn_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        current_employee_id = identity.employee_id
+        turn = active_store.get_turn(current_employee_id, turn_id)
         if turn is None:
             return _error_response(404, "not_found", "Turn not found")
 
@@ -977,53 +1574,86 @@ def create_v1_app(
             except ValueError:
                 return _error_response(410, "EVENT_CURSOR_EXPIRED", "Invalid event cursor")
 
-        queue: asyncio.Queue[tuple[int, str, dict[str, Any]]] = asyncio.Queue()
-        active = active_turns.get(turn_id)
-        if active is not None:
-            active.subscribers.add(queue)
+        subscription = active_bus.subscribe_turn(turn_id, after_seq=after_seq)
 
         async def event_stream():
             last_sent = after_seq
             try:
-                for seq, ev_type, data in store.list_events_after(turn_id, last_sent):
+                for seq, ev_type, data in active_store.list_events_after(turn_id, last_sent):
                     last_sent = seq
-                    yield f"id: {seq}\nevent: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    yield (
+                        f"id: {seq}\nevent: {ev_type}\n"
+                        f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    )
                     if ev_type == "terminal":
                         return
 
-                current = store.get_turn(employee_id, turn_id)
+                current = active_store.get_turn(current_employee_id, turn_id)
                 if current is not None and current["status"] in TERMINAL_STATUSES:
-                    # Drain any events committed between initial replay and terminal transition.
-                    for seq, ev_type, data in store.list_events_after(turn_id, last_sent):
+                    for seq, ev_type, data in active_store.list_events_after(turn_id, last_sent):
                         last_sent = seq
-                        yield f"id: {seq}\nevent: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                        yield (
+                            f"id: {seq}\nevent: {ev_type}\n"
+                            f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                        )
                         if ev_type == "terminal":
                             return
-                    yield f"event: terminal\ndata: {json.dumps({'turn': current}, ensure_ascii=False)}\n\n"
+                    yield (
+                        f"event: terminal\n"
+                        f"data: {json.dumps({'turn': current}, ensure_ascii=False)}\n\n"
+                    )
                     return
 
                 while True:
                     try:
-                        seq, ev_type, data = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        seq, ev_type, data = await asyncio.wait_for(
+                            subscription.__anext__(), timeout=15.0
+                        )
                     except asyncio.TimeoutError:
                         if await request.is_disconnected():
                             return
-                        if turn_id not in active_turns:
-                            latest = store.get_turn(employee_id, turn_id)
-                            if latest is not None and latest["status"] in TERMINAL_STATUSES:
-                                yield f"event: terminal\ndata: {json.dumps({'turn': latest}, ensure_ascii=False)}\n\n"
-                                return
+                        latest = active_store.get_turn(current_employee_id, turn_id)
+                        if latest is not None and latest["status"] in TERMINAL_STATUSES:
+                            for rseq, rtype, rdata in active_store.list_events_after(
+                                turn_id, last_sent
+                            ):
+                                last_sent = rseq
+                                yield (
+                                    f"id: {rseq}\nevent: {rtype}\n"
+                                    f"data: {json.dumps(rdata, ensure_ascii=False)}\n\n"
+                                )
+                                if rtype == "terminal":
+                                    return
+                            yield (
+                                f"event: terminal\n"
+                                f"data: {json.dumps({'turn': latest}, ensure_ascii=False)}\n\n"
+                            )
+                            return
                         yield ": keepalive\n\n"
                         continue
+                    except StopAsyncIteration:
+                        latest = active_store.get_turn(current_employee_id, turn_id)
+                        if latest is not None and latest["status"] in TERMINAL_STATUSES:
+                            yield (
+                                f"event: terminal\n"
+                                f"data: {json.dumps({'turn': latest}, ensure_ascii=False)}\n\n"
+                            )
+                        return
                     if seq <= last_sent:
                         continue
                     last_sent = seq
-                    yield f"id: {seq}\nevent: {ev_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    yield (
+                        f"id: {seq}\nevent: {ev_type}\n"
+                        f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    )
                     if ev_type == "terminal":
                         return
             finally:
-                if active is not None:
-                    active.subscribers.discard(queue)
+                aclose = getattr(subscription, "aclose", None)
+                if callable(aclose):
+                    res = aclose()
+                    if inspect.isawaitable(res):
+                        await res
 
         return StreamingResponse(
             event_stream(),
@@ -1037,50 +1667,44 @@ def create_v1_app(
 
     @app.post("/v1/turns/{turn_id}/cancel")
     async def cancel_turn(turn_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        turn = store.get_turn(employee_id, turn_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        turn = active_store.get_turn(identity.employee_id, turn_id)
         if turn is None:
             return _error_response(404, "not_found", "Turn not found")
         if turn["status"] in TERMINAL_STATUSES:
             return JSONResponse(turn, status_code=200)
 
-        updated = store.update_turn(turn_id, status="cancel_requested")
-        active = active_turns.get(turn_id)
-        if active is not None:
-            active.cancel_event.set()
-            conv = store.get_conversation(employee_id, turn["conversation_id"])
-            agent = agents_by_id.get(conv["skill_id"]) if conv else None
-            if agent is not None and hasattr(agent, "cancel_run"):
-                try:
-                    agent.cancel_run(turn_id)
-                except Exception:
-                    logger.debug("agent.cancel_run ignored for %s", turn_id)
-            if active.task is not None:
-                active.task.cancel()
-        else:
-            cancelled = store.update_turn(turn_id, status="cancelled")
+        updated = active_store.update_turn(turn_id, status="cancel_requested")
+        await active_bus.publish_cancel(turn_id)
+
+        if turn_id in active_turns:
+            await _trigger_local_cancel(turn_id)
+            return JSONResponse(updated or turn, status_code=202)
+
+        if active_bus.backend_name == "in_memory":
+            cancelled = active_store.update_turn(turn_id, status="cancelled")
             if cancelled is not None:
-                _emit(turn_id, "terminal", {"turn": cancelled})
+                await _emit(turn_id, "terminal", {"turn": cancelled})
                 return JSONResponse(cancelled, status_code=200)
         return JSONResponse(updated or turn, status_code=202)
 
     @app.post("/v1/turns/{turn_id}/inputs")
     async def answer_turn_input(turn_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        turn = store.get_turn(employee_id, turn_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        turn = active_store.get_turn(identity.employee_id, turn_id)
         if turn is None:
             return _error_response(404, "not_found", "Turn not found")
         return _error_response(409, "conflict", "Turn is not awaiting input")
 
     @app.post("/v1/uploads")
     async def upload_attachment(request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
         try:
             body = await request.json()
         except Exception:
@@ -1092,9 +1716,12 @@ def create_v1_app(
         filename = str(body.get("filename") or "").strip()
         mime_type = str(body.get("mime_type") or "application/octet-stream")
         content_b64 = body.get("content_base64")
-        skill_spec = skills_by_id.get(skill_id)
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(skill_id)
         if skill_spec is None:
             return _error_response(404, "not_found", "Skill not found")
+        if not active_auth.is_skill_authorized(skill_id, skill_spec.get("_access_meta"), identity):
+            return _error_response(403, "forbidden", "暂无该技能使用权限")
         rule = skill_spec.get("attachments")
         if not rule or not filename or not isinstance(content_b64, str):
             return _error_response(422, "invalid_input", "Attachment rejected by skill rules")
@@ -1105,8 +1732,8 @@ def create_v1_app(
         max_bytes = min(int(rule.get("max_bytes", 0)), MAX_UPLOAD_BYTES)
         if len(raw_bytes) > max_bytes:
             return _error_response(422, "invalid_input", "Attachment exceeds max_bytes")
-        meta = store.save_artifact(
-            employee_id=employee_id,
+        meta = active_store.save_artifact(
+            employee_id=identity.employee_id,
             filename=filename,
             mime_type=mime_type,
             raw_bytes=raw_bytes,
@@ -1116,10 +1743,10 @@ def create_v1_app(
 
     @app.get("/v1/artifacts/{artifact_id}/download")
     async def download_artifact(artifact_id: str, request: Request) -> Response:
-        denied = _check_auth(request)
-        if denied is not None:
-            return denied
-        found = store.get_artifact(employee_id, artifact_id)
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        found = active_store.get_artifact(identity.employee_id, artifact_id)
         if found is None:
             return _error_response(404, "not_found", "Artifact not found")
         meta, mime_type, storage_path = found

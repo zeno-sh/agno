@@ -1,23 +1,37 @@
-"""Company skill agents: LLM agents with sandboxed script tools, served by AgentOS.
+"""Company skill agents: Agno 3.1 AgentFactory-backed skill agents with sandboxed script tools.
 
-Each skill is a standard agno Agent (shared relay model + tool functions). The
-fixed Python scripts stay the source of deterministic results and keep running
-in isolated subprocesses (empty env, no shell, hard timeout).
+Each skill declares its model and reasoning policy. Reusable ``OpenAIResponses``
+model instances live outside the factory callable in ``ModelPool``, while
+``AgentFactory`` constructs a request-scoped ``Agent`` validated by Pydantic
+``input_schema`` so concurrent requests never mutate a shared singleton model.
 """
+
+from __future__ import annotations
 
 import json
 import logging
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Sequence, cast
 
-from agno.agent import Agent
-from common import db, model as relay_model
-from pydantic import Field
+from agno.agent import Agent, AgentFactory
+from agno.factory import RequestContext
+from common import CONFIG, db, model as relay_model
+from model_pool import ModelPool, ReasoningEffort
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 SKILL_ROOT = Path(__file__).resolve().parent / "private-skills"
+
+model_pool = ModelPool.from_config(CONFIG)
+
+
+class SkillRuntimeInput(BaseModel):
+    """Validated per-turn model and reasoning selection passed to ``AgentFactory``."""
+
+    model_id: str = "glm-5.3"
+    reasoning_effort: ReasoningEffort = "low"
 
 
 def _run_sandbox(skill: str, payload: dict, timeout: float) -> dict:
@@ -65,20 +79,55 @@ def query_earthquake_catalog(
     return str(data["answer"])
 
 
-def _skill_agent(agent_id: str, name: str, description: str, instructions: str, tools) -> Agent:
-    return Agent(
+def _skill_factory(
+    agent_id: str,
+    name: str,
+    description: str,
+    instructions: str,
+    tools: Sequence[Any],
+    *,
+    fallback_ids: Sequence[str] = ("glm-5.3-flash",),
+    tool_call_limit: int = 6,
+) -> AgentFactory:
+    tool_list = list(tools)
+
+    def _build(ctx: RequestContext) -> Agent:
+        cfg = cast(SkillRuntimeInput, ctx.input) if ctx.input is not None else SkillRuntimeInput()
+        try:
+            selected_model = model_pool.get(cfg.model_id, cfg.reasoning_effort)
+            fallbacks = [
+                fb
+                for fb in model_pool.fallbacks(fallback_ids, cfg.reasoning_effort)
+                if fb.id != selected_model.id
+            ]
+        except ValueError:
+            selected_model = relay_model
+            fallbacks = []
+
+        return Agent(
+            id=agent_id,
+            name=name,
+            description=description,
+            model=selected_model,
+            fallback_models=fallbacks or None,
+            tools=tool_list,
+            instructions=instructions,
+            db=db,
+            tool_call_limit=tool_call_limit,
+            telemetry=False,
+        )
+
+    return AgentFactory(
         id=agent_id,
         name=name,
         description=description,
-        model=relay_model,
-        tools=list(tools),
-        instructions=instructions,
         db=db,
-        telemetry=False,
+        factory=_build,
+        input_schema=SkillRuntimeInput,
     )
 
 
-calculator_agent = _skill_agent(
+calculator_agent = _skill_factory(
     "calculator-agent",
     "计算器",
     "十进制四则表达式计算，支持括号及正负号",
@@ -89,7 +138,7 @@ calculator_agent = _skill_agent(
     [calculate_expression],
 )
 
-earthquake_agent = _skill_agent(
+earthquake_agent = _skill_factory(
     "http-info-agent",
     "HTTP 查询（地震目录）",
     "查询指定坐标 500 公里内最近 30 天的最新地震记录",
@@ -101,3 +150,17 @@ earthquake_agent = _skill_agent(
 )
 
 skill_agents = [calculator_agent, earthquake_agent]
+
+# Backward-compatible static Agent list for admin.py (AgentOS console/studio).
+script_agents = [
+    factory.resolve(
+        RequestContext(
+            input={
+                "model_id": model_pool.default_model_id,
+                "reasoning_effort": model_pool.default_effort,
+            }
+        ),
+        expected_type=Agent,
+    )
+    for factory in skill_agents
+]

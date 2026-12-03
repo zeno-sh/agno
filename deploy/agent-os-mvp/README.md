@@ -1,5 +1,37 @@
 # 内网 AgentOS MVP
 
+## ERP OAuth 2.0 + BFF 多员工登录与 RBAC 权限控制（2026-11-28，本地已完成离线验证，待 ERP 建客户端后联调部署）
+
+零改动复用芋道 ERP（`yudao-module-system`）标准 OAuth 2.0 接口，补齐企业多员工身份认证、跨租户与员工数据隔离及技能级 RBAC 授权（**当前仅完成本地开发与全量离线单测，尚未部署覆盖 `192.168.1.200` 或执行真实数据库写入**）：
+
+- **BFF 鉴权与会话表（[runtime/v1_auth.py](runtime/v1_auth.py)、[production/migrations/002_company_v1_auth_pg.sql](production/migrations/002_company_v1_auth_pg.sql)）**：ERP 上游令牌仅驻留服务端 `company_v1.auth_sessions`，桌面端仅持短效 `dsh_at_*`（30m）与可轮换 `dsh_rt_*`（30d），数据库仅存客户端令牌 SHA-256 摘要；支持 `legacy_static`（默认兼容）/ `hybrid`（过渡）/ `erp_oauth2`（生产严格）三种模式；多租户复合身份为 `t{tenant_id}:u{user_id}`。
+- **网关多员工隔离与 RBAC 拦截（[runtime/v1_gateway.py](runtime/v1_gateway.py)、[runtime/employee.py](runtime/employee.py)、[runtime/skill_loader.py](runtime/skill_loader.py)）**：新增 `/v1/auth/config`、`/v1/auth/login`、`/v1/auth/sso/exchange`、`/v1/auth/refresh`、`/v1/auth/logout`（`Cache-Control: no-store`，Nginx `/v1/auth/` 关闭 `proxy_next_upstream` 防重放）；全部会话/轮次/SSE/上传/下载及 Agno `TrustedContext` 均按 `identity.employee_id` 强隔离；技能按 `admin_roles`、`allowed_roles`、`ai:skill:<id>` 权限码与 `visibility` fail-closed 过滤与 `403 forbidden` 拦截。
+- **配套客户端插件**：`ai-workspace-client-plugins/artifacts/maipro-company-bundle-1.0.20261128142331.tgz`（86 文件，支持多租户 ERP 账密登录、RFC 8252 Loopback SSO、并发单飞 401 透明刷新与切号清缓存；因新增 `@Remote` 方法，安装后须 `Cmd + Q` 彻底重启桌面端）。详见 [production/README.md](production/README.md) 第 4 节 ERP 后台客户端与权限码创建步骤。
+
+## 生产高可用与零中断热重载基建（2026-11-26，本地已完成验证，待排期部署）
+
+按生产高可用架构补齐无状态多副本与零中断 Skill 热更新基建（**当前本地已完成开发与全量离线/跨副本验证，尚未部署覆盖 `192.168.1.200` 现有单进程测试服务**）：
+
+- **存储抽象层（[runtime/v1_store.py](runtime/v1_store.py)、[production/migrations/001_company_v1_pg.sql](production/migrations/001_company_v1_pg.sql)）**：生产采用独立 PostgreSQL `company_v1` schema（不触碰 `agentos` schema），通过 `owner_instance_id` / `lease_expires_at` 租约与 `FOR UPDATE SKIP LOCKED` 防止多副本互相误杀活跃轮次；开发与单测继续兼容 `SqliteV1Store` 平滑升级。
+- **跨副本事件总线与原子热重载（[runtime/v1_bus.py](runtime/v1_bus.py)、[runtime/skill_registry.py](runtime/skill_registry.py)）**：生产采用 Redis Streams 实现跨副本 SSE `Last-Event-ID` 无缝续传、Redis 分布式取消与集群 Skill 热重载广播；网关通过不可变双缓冲 `HotReloadSkillRegistry` 实现校验通过才原子切换、失败保活旧版、在途轮次零中断。
+- **网关探针与优雅停机（[runtime/common.py](runtime/common.py)、[runtime/v1_gateway.py](runtime/v1_gateway.py)、[runtime/employee.py](runtime/employee.py)）**：补齐受控入库的 `common.py`，新增 `/healthz`、`/readyz`（draining 返 503 摘流）及受 `X-Internal-Token` 保护的 `/internal/reload-skills`、`/internal/drain`、`/internal/status`。
+- **生产编排与滚动发布（[production/README.md](production/README.md)）**：提供 `docker-compose.prod.yml`（PG18 + Redis7 AOF + 双副本网关 + Nginx 1.27）、`Dockerfile.gateway`、`nginx/gateway.conf`（SSE 禁缓冲 + `/v1/auth/` 防重放 + 封禁 `/internal/*` 403）、`config/prod.example.json`、`scripts/rolling-deploy.sh`；配套私有 Skill 仓库 `skill-tools` 默认升级为零中断热重载优先发布（支持 `--reload-url`、`--no-restart-fallback`、`--force-restart`）。
+
+### 部署与运维必检防踩坑清单
+1. **整组同步运行时模块**：升级单机测试机（`192.168.1.200`）时，必须同步全部 7 个关联模块（`v1_auth.py`、`v1_store.py`、`v1_bus.py`、`skill_registry.py`、`employee.py`、`v1_gateway.py`、`skill_loader.py`），切勿只单独上传 `v1_gateway.py` 或 `skill_loader.py`。
+2. **只读冒烟隔离**：发布预检必须保留 `AGENTOS_SMOKE_ONLY=1`，确保预检进程不初始化 `create_v1_app`、不打开线上数据库或误回收在途轮次。
+3. **脱敏进度流规范**：`skill_loader.py` 仅将脚本 `stderr` 中以 `@@PROGRESS@@ ` 开头的单行脱敏中文步骤转发至 SSE `stage.detail`，`v1_gateway.py` 内置关键字兜底过滤，严禁脚本在进度行输出 SQL、表名、字段名或凭据。
+4. **只读数据库凭据**：`READONLY_DB_*` 仅维护在服务器 `config/mvp.json`（或生产 `config/prod.json`，权限 `0600`）的 `secrets` 字段下，不入库、不打包；修改后新版网关调用 `/internal/reload-skills` 即可生效。
+5. **生产发布严禁意外重启**：生产环境发布 Skill 时务必传 `--no-restart-fallback`，避免热重载未就绪时自动回退触发 `systemctl restart`。
+
+## 策略落地：Agno 3.1 多模型池、3 档思考深度与 Skill 自动加载器（2026-11-26，已部署）
+
+配合统一清单规范与客户端插件 `maipro-company-bundle-1.0.20261126110725.tgz`，`192.168.1.200:7778` 员工网关升级为 Agno 3.1 `ModelPool` + `AgentFactory` + `skill_loader` 动态加载架构（[runtime/model_pool.py](runtime/model_pool.py)、[runtime/skill_loader.py](runtime/skill_loader.py)、[runtime/script_agents.py](runtime/script_agents.py)、[runtime/v1_gateway.py](runtime/v1_gateway.py)、[runtime/employee.py](runtime/employee.py)）：
+
+- 支持 4 个云端模型（`glm-5.4 / glm-5.3 / glm-5.3-flash / glm-5.3-flashx`）与 3 档思考深度（`low / high / max`），`/v1/skills` 下发裁决后的 `runtime` 策略，越权参数返回 `422 invalid_input`，轮次落盘实际生效的 `model_id` 与 `reasoning_effort` 且支持同会话跨轮切换。
+- 启动时自动加载 `/root/agent-os-poc/mvp/private-skills/published/<id>/current`（指向 `releases/<version>/<id>`）中的已发布 Skill（支持 `instruction` 与 `python` 沙箱两种执行模式），配合私有 Skill 仓库的 `scripts/publish-skill.sh` 可一键校验、白名单打包、原子发布、回退与下架，新增 Skill 无需修改 Agno 或客户端代码。
+- 升级前文件备份在 `/root/agent-os-poc/backups/runtime-policy-20261126/` 与 `/root/agent-os-poc/backups/skill-loader-20261126/`；`script_agents.py` 同时保留 `script_agents` 导出以兼容 `admin.py`。
+
 ## 架构切换：员工端升级 `/v1/*` 独立云端会话网关（2026-11-25，已部署）
 
 配合客户端独立云端会话插件 `maipro-company-bundle-1.0.20261125145333.tgz`，员工端口 `192.168.1.200:7778` 切换为 `/v1/*` 产品网关（[runtime/v1_gateway.py](runtime/v1_gateway.py)、[runtime/employee.py](runtime/employee.py)），仅开放 `/health` 与 Bearer 鉴权的 `/v1/*`，旧 `/agents`、`/sessions` 返回 404；管理端 `127.0.0.1:7777` 不受影响。`/v1` 会话、轮次、幂等键、SSE 游标与附件元数据落盘于 `/root/agent-os-poc/data/company_v1.db`（SQLite WAL），未改动 PostgreSQL 结构。旧版 `employee.py` 备份在 `/root/agent-os-poc/backups/v1-gateway-20261125/employee.py`；回退时恢复该文件并重启 `agno-mvp-employee.service` 即可。

@@ -1,0 +1,111 @@
+{
+  "employee_token": "<CHANGE_ME_EMPLOYEE_BEARER_TOKEN>",
+  "internal_admin_token": "<CHANGE_ME_INTERNAL_ADMIN_TOKEN>",
+  "auth": {
+    "mode": "erp_oauth2",
+    "access_token_ttl_sec": 1800,
+    "refresh_token_ttl_sec": 2592000,
+    "erp_recheck_interval_sec": 300,
+    "admin_roles": ["super_admin", "tenant_admin"],
+    "default_skill_visibility": "all_employees",
+    "erp_oauth2": {
+      "base_url": "https://erp.internal.example.com",
+      "sso_authorize_url": "https://erp-web.internal.example.com/sso",
+      "client_id": "ai-workspace",
+      "client_secret": "REPLACE_WITH_ERP_OAUTH2_CLIENT_SECRET",
+      "scopes": "user.read",
+      "password_login_enabled": true,
+      "default_tenant_id": 1,
+      "tenants": [
+        { "id": 1, "name": "st" },
+        { "id": 202, "name": "斯域电商" },
+        { "id": 204, "name": "starLY" }
+      ],
+      "timeout_sec": 10.0,
+      "tenant_cache_ttl_sec": 300
+    },
+    "skill_access": {
+      "amazon-finance-audit": {
+        "visibility": "restricted",
+        "allowed_roles": ["super_admin", "tenant_admin", "finance", "finance manager"],
+        "required_permissions": ["ai:skill:amazon-finance-audit"]
+      },
+      "mysql-readonly": {
+        "visibility": "ops_and_dev",
+        "allowed_roles": ["super_admin", "tenant_admin", "custom_admin"],
+        "required_permissions": ["ai:skill:mysql-readonly"]
+      }
+    }
+  },
+  "database_url": "postgresql+psycopg://agentos_app:<CHANGE_ME_POSTGRES_PASSWORD>@postgres:5432/agentos_prod",
+  "v1_store_url": "postgresql+psycopg://agentos_app:<CHANGE_ME_POSTGRES_PASSWORD>@postgres:5432/agentos_prod",
+  "v1_store_schema": "company_v1",
+  "redis_url": "redis://:<CHANGE_ME_REDIS_PASSWORD>@redis:6379/0",
+  "graceful_drain_timeout_sec": 90,
+  "turn_lease_ttl_sec": 60,
+  "base_url": "https://model-relay.internal.example.com/v1",
+  "api_key": "<CHANGE_ME_MODEL_RELAY_API_KEY>",
+  "headers": {},
+  "model": "glm-5.3",
+  "default_model": "glm-5.3",
+  "default_reasoning_effort": "low",
+  "models": [
+    {
+      "id": "glm-5.4",
+      "label": "glm-5.4",
+      "reasoning_efforts": ["low", "high", "max"],
+      "timeout": 180
+    },
+    {
+      "id": "glm-5.3",
+      "label": "glm-5.3",
+      "reasoning_efforts": ["low", "high", "max"],
+      "timeout": 180
+    },
+    {
+      "id": "glm-5.3-flash",
+      "label": "glm-5.3-flash",
+      "reasoning_efforts": ["low", "high", "max"],
+      "timeout": 180
+    },
+    {
+      "id": "glm-5.3-flashx",
+      "label": "glm-5.3-flashx",
+      "reasoning_efforts": ["low", "high", "max"],
+      "timeout": 180
+    }
+  ],
+  "agent_policies": {
+    "calculator-agent": {
+      "model": {
+        "mode": "platform_all",
+        "default": "glm-5.3",
+        "fallbacks": ["glm-5.3-flash"]
+      },
+      "reasoning": {
+        "mode": "selectable",
+        "default": "low",
+        "allowed": ["low", "high", "max"],
+        "expose": false
+      },
+      "tool_call_limit": 6
+    },
+    "http-info-agent": {
+      "model": {
+        "mode": "platform_all",
+        "default": "glm-5.3",
+        "fallbacks": ["glm-5.3-flash"]
+      },
+      "reasoning": {
+        "mode": "selectable",
+        "default": "low",
+        "allowed": ["low", "high", "max"],
+        "expose": false
+      },
+      "tool_call_limit": 6
+    }
+  },
+  "secrets": {
+    "EXAMPLE_PRIVATE_SKILL_API_KEY": "<CHANGE_ME_SKILL_SECRET>"
+  }
+}

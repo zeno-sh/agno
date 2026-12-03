@@ -1,5 +1,24 @@
 # MVP 验证记录
 
+## 2026-11-28 ERP OAuth 2.0 + BFF 多员工登录与 RBAC 权限控制（离线验证 + 192.168.1.200 实机 `hybrid` 部署验收）
+
+**状态：离线全量验证与 `192.168.1.200` 实机部署探针通过（待桌面端安装新包实测真实员工登录）。**
+
+- **测试 ERP 实连验收（`http://49.235.166.137:48080`，`shitengtest.system_oauth2_client.id=44`）**：
+  - 核对 `ai-workspace` 客户端：`scopes=["user.read"]`、`refresh_token_validity_seconds=2592000`、`authorized_grant_types=["password","authorization_code","refresh_token"]`、`redirect_uris=["http://127.0.0.1"]`；
+  - `V1AuthService` 实连验证 `get_public_auth_config()`（动态拉回 `1:st`、`202:斯域电商`、`204:starLY`）、`resolve_tenant_id("斯域电商")=202`、密码模式 + `scope=user.read` 放行至账密校验（返回 `401 invalid_credentials`）、授权码模式 + `http://127.0.0.1:54321/callback` 前缀校验放行至 code 校验、`check-token` Basic Auth 放行。
+- **`192.168.1.200:7778` 部署与在线验收**：
+  - 备份至 `/root/agent-os-poc/backups/erp-auth-20261128/`；整组同步全部 7 个运行时模块并 SHA-256 逐一核对通过；`config/mvp.json`（`0600`）增量写入 `auth`（`mode=hybrid`）；`AGENTOS_SMOKE_ONLY=1` 预检通过后重启 `agno-mvp-employee.service`（7s 就绪，`agno-mvp-admin.service` 未动，PostgreSQL 未动）；
+  - 外网探针：`/health` 200、`/v1/auth/config` 200（3 租户）、未鉴权 `/v1/skills` 401、外网 `/internal/status` 403、`/v1/auth/login` 穿透测试 ERP 返回 `401 invalid_credentials`、旧静态令牌 `/v1/me` 与 `/v1/skills` 200；编译版 `@maipro/company-host` `authConfig()` 实连解析通过。
+
+- **后端单元测试**：执行 `.venvs/demo/bin/python -m unittest discover -s deploy/agent-os-mvp/tests -p 'test_v1_*.py' -v`，**56 / 56 项全部通过**（耗时 `1.666s`）：
+  - `test_v1_auth.py`（16/16）：基于 `httpx.MockTransport` 完整模拟芋道 ERP OAuth 2.0 端点，验证密码登录、Basic Auth + `tenant-id` 请求头、BFF 令牌隔离（库中仅存客户端令牌 SHA-256 摘要，不下发 ERP 令牌）、多租户同 `user_id` 隔离（`t1:u100` vs `t202:u100`）、授权码 SSO 交换、刷新轮换与权限实时同步、离职/禁用即时吊销、登出双向吊销、`hybrid`/`erp_oauth2` 边界、RBAC 权限矩阵、SQLite 共库及 `002_company_v1_auth_pg.sql` 与 SQLAlchemy Core 表结构 100% 一致性校验。
+  - `test_v1_gateway.py`（16/16）：10 项既有 `/v1` 网关/热重载/摘流/脱敏进度流测试保持全通 + 6 项新增端到端 FastAPI 测试，验证 `/v1/auth/*` 全周期及 `Cache-Control: no-store`、同租户与跨租户会话/轮次/SSE/取消/上传/下载 404/422 强隔离、RBAC 过滤与角色回收后 403 强拦截、`AgentFactory` 收到完整 `TrustedContext(claims=...)`、`skill_loader` RBAC 元数据透传。
+  - `test_v1_bus_and_registry.py`（14/14）、`test_v1_store.py`（10/10）：全通。
+- **配置与运维校验**：`prod.example.json` JSON 校验通过、`docker compose -f deploy/agent-os-mvp/production/docker-compose.prod.yml config -q`（含 `001` + `002` PG 迁移只读挂载与 `AGENTOS_ERP_*` 透传）通过、`employee.py` `AGENTOS_SMOKE_ONLY=1` 只读冒烟不触碰数据库。
+- **配套客户端插件验证与打包**：在 `ai-workspace-client-plugins` 执行 `pnpm pack:bundle`，`verify-structure` + Typert 代码生成 + TypeScript 编译 + **14 个测试文件 81 / 81 项用例**全部通过，产出制品 `artifacts/maipro-company-bundle-1.0.20261128142331.tgz`（86 文件，SHA-256 `7e9124127a208783f43ab0fca3b605558c5cd1b11fb7a91cf3076fc991b8ced6`）。
+- **边界说明**：尚未在公司 ERP 后台创建 `ai-workspace` OAuth2 客户端并执行真机联调；未改动 `192.168.1.200`、`deepseek-harness` 或 `yudao-cloud-gitee`。
+
 ## 2026-11-16 结构化技能自由文本 note 上线
 
 **状态：通过。** `calculate` / `query_earthquakes` 新增可选 `note` 参数：脚本按参数执行不变（`ScriptModel` 以 `script_fields` 白名单剥离 note），note 非空时服务层用共享中转模型（`common.py` 的 `relay_model`，glm-5.3）组织"脚本结果 + 用户补充要求"为最终 answer，LLM 失败回退纯脚本结果。触发场景：用户实测发现输入框提示词只进对话流不参与执行，明确要求参数与提示词共同构成一次技能调用。

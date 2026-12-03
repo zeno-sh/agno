@@ -1,0 +1,24 @@
+# 公司私有 Skill 平台（/v1 员工网关）生产运行依赖清单
+# 镜像基础环境：python:3.12-slim
+
+# Agno AgentOS 核心运行时与内置工具链
+agno[os]==3.1.10
+openai>=1.50.0
+
+# Web 网关与 ASGI 服务器（uvicorn[standard] 含 uvloop / httptools）
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+
+# PostgreSQL 持久化（company_v1 业务库 + agentos 会话库，含连接池）
+psycopg[binary,pool]>=3.2.0,<4.0.0
+sqlalchemy>=2.0.30,<3.0.0
+
+# Redis 跨副本事件总线（SSE 广播、取消信号、Skill 热重载广播）
+redis>=5.2.0,<7.0.0
+
+# 企业内部只读数据库技能驱动与 MySQL 8.0 认证 / 令牌对称封装依赖
+PyMySQL==1.1.1
+cryptography>=43.0.0
+
+# 异步 HTTP 客户端（模型网关调用与探活检查）
+httpx>=0.28.0,<1.0.0
