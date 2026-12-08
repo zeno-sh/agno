@@ -124,4 +124,6 @@ else:
         turn_lease_ttl_sec=int(
             _config_or_env("TURN_LEASE_TTL_SEC", "turn_lease_ttl_sec", 60)
         ),
+        datasource_config_provider=_resolve_live_config,
+        schedule_db=db,
     )

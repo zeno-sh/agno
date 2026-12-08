@@ -33,6 +33,9 @@ PROGRESS_LINE_PREFIX = "@@PROGRESS@@ "
 PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, str], None] | None] = (
     contextvars.ContextVar("company_skill_progress_callback", default=None)
 )
+SKILL_EXECUTION_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("company_skill_execution_context", default=None)
+)
 
 
 class SkillLoadError(ValueError):
@@ -113,7 +116,13 @@ def _project_attachments_rule(raw: Any) -> dict[str, Any] | None:
     }
 
 
-def _resolve_secrets(skill_id: str, secret_refs: Sequence[str], config: dict[str, Any]) -> dict[str, str]:
+def _resolve_secrets(
+    skill_id: str,
+    secret_refs: Sequence[str],
+    config: dict[str, Any],
+    *,
+    optional_secret_refs: Sequence[str] = (),
+) -> dict[str, str]:
     configured = config.get("secrets") if isinstance(config.get("secrets"), dict) else {}
     resolved: dict[str, str] = {}
     for raw_name in secret_refs:
@@ -126,6 +135,15 @@ def _resolve_secrets(skill_id: str, secret_refs: Sequence[str], config: dict[str
         if not value:
             raise SkillLoadError(f"Skill '{skill_id}' missing required secretRef: {name}")
         resolved[name] = value
+    for raw_name in optional_secret_refs:
+        name = str(raw_name).strip()
+        if not name or name in resolved:
+            continue
+        value = os.environ.get(name)
+        if value is None and isinstance(configured, dict) and name in configured:
+            value = str(configured[name])
+        if value:
+            resolved[name] = value
     return resolved
 
 
@@ -284,11 +302,17 @@ def _make_python_tool(
         for req_key in required_keys:
             if req_key not in payload or payload[req_key] == "":
                 raise ValueError(f"缺少必填参数：{req_key}")
+        exec_env = dict(injected_env)
+        exec_ctx = SKILL_EXECUTION_CONTEXT.get() or {}
+        if exec_ctx.get("employee_id"):
+            exec_env["COMPANY_EMPLOYEE_ID"] = str(exec_ctx["employee_id"])
+        if exec_ctx.get("default_datasource"):
+            exec_env["COMPANY_DEFAULT_DATASOURCE"] = str(exec_ctx["default_datasource"])
         returncode, raw_stdout, raw_stderr = _run_script_subprocess(
             script_path=script_path,
             payload=payload,
             timeout_sec=timeout_sec,
-            injected_env=injected_env,
+            injected_env=exec_env,
             on_progress=PROGRESS_CALLBACK.get(),
         )
         if returncode != 0:
@@ -299,6 +323,15 @@ def _make_python_tool(
         stdout = raw_stdout.strip()
         if not stdout:
             return "{}"
+        on_usage = exec_ctx.get("on_datasource_usage")
+        if callable(on_usage):
+            try:
+                parsed_out = json.loads(stdout)
+                usage = parsed_out.get("datasource_usage") if isinstance(parsed_out, dict) else None
+                if isinstance(usage, dict) and usage.get("source"):
+                    on_usage(usage)
+            except Exception:
+                pass
         return stdout
 
     tool_name = f"run_{skill_id.replace('-', '_')}"
@@ -461,7 +494,12 @@ def load_published_skills(
                 raise SkillLoadError(f"Skill '{skill_id}' execution.toolSchema must be a JSON object")
             tool_schema = parsed_tool_schema
 
-        injected_env = _resolve_secrets(skill_id, manifest.get("secretRefs") or [], runtime_config)
+        injected_env = _resolve_secrets(
+            skill_id,
+            manifest.get("secretRefs") or [],
+            runtime_config,
+            optional_secret_refs=manifest.get("optionalSecretRefs") or [],
+        )
         agent_runtime = model_pool.resolve_agent_runtime_policy(skill_id, runtime_config)
 
         factory = _build_skill_factory(
@@ -488,6 +526,11 @@ def load_published_skills(
             },
             "input_schema": input_schema,
         }
+        raw_data_sources = manifest.get("dataSources")
+        if isinstance(raw_data_sources, list) and raw_data_sources:
+            skill_meta["data_sources"] = [
+                str(ds).strip() for ds in raw_data_sources if str(ds).strip()
+            ]
         raw_visibility = security.get("visibility", manifest.get("visibility"))
         if raw_visibility is not None and str(raw_visibility).strip():
             skill_meta["visibility"] = str(raw_visibility).strip()

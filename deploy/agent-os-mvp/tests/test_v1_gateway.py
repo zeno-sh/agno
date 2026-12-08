@@ -1383,7 +1383,8 @@ class TestV1GatewayErpAuthAndRbac(_unittest.TestCase):
                 self.assertEqual(cfg["mode"], "erp_oauth2")
                 self.assertTrue(cfg["password_login_enabled"])
                 self.assertTrue(cfg["sso_enabled"])
-                self.assertEqual(len(cfg["tenants"]), 2)
+                self.assertEqual(cfg["tenants"], [])
+                self.assertIsNone(cfg["default_tenant_id"])
 
                 # 2. Invalid credentials -> 401 with Cache-Control: no-store
                 bad_login = client.post(

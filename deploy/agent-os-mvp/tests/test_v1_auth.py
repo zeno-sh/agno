@@ -451,9 +451,32 @@ class TestErpOAuth2Flows(unittest.IsolatedAsyncioTestCase):
                 )
             return httpx.Response(404)
 
-        svc, store = self._build_service(handler)
+        # Default expose_tenants=False hides tenant list and default_tenant_id from public auth/config
+        svc_default, store_default = self._build_service(
+            handler,
+            erp_cfg=_make_erp_config(default_tenant_id=1),
+        )
         try:
-            # Public config fetches tenant list and caches within TTL
+            pub_default = await svc_default.get_public_auth_config()
+            self.assertEqual(pub_default["tenants"], [])
+            self.assertIsNone(pub_default["default_tenant_id"])
+            self.assertEqual(list_calls["count"], 0)
+            with self.assertRaises(AuthError) as missing_ctx:
+                await svc_default.login_password(None, "unknown-corp", "user_1", "pw1")
+            self.assertEqual(missing_ctx.exception.status_code, 400)
+            self.assertEqual(missing_ctx.exception.code, "invalid_tenant")
+            self.assertEqual(missing_ctx.exception.field, "tenant_name")
+        finally:
+            await svc_default.aclose()
+            store_default.close()
+
+        tenant_calls.clear()
+        svc, store = self._build_service(
+            handler,
+            erp_cfg=_make_erp_config(expose_tenants=True),
+        )
+        try:
+            # Explicit expose_tenants=True fetches tenant list and caches within TTL
             pub1 = await svc.get_public_auth_config()
             pub2 = await svc.get_public_auth_config()
             self.assertEqual(len(pub1["tenants"]), 2)

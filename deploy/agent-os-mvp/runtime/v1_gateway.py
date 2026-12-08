@@ -44,9 +44,25 @@ from model_pool import DEFAULT_PLATFORM_MODELS, VALID_REASONING_EFFORTS
 from skill_registry import HotReloadSkillRegistry, SkillLoaderFn
 
 try:
-    from skill_loader import PROGRESS_CALLBACK as _SKILL_PROGRESS_CALLBACK
+    from skill_loader import (
+        PROGRESS_CALLBACK as _SKILL_PROGRESS_CALLBACK,
+        SKILL_EXECUTION_CONTEXT as _SKILL_EXECUTION_CONTEXT,
+    )
 except ImportError:  # pragma: no cover - optional when skill_loader is absent
     _SKILL_PROGRESS_CALLBACK = None  # type: ignore[assignment]
+    _SKILL_EXECUTION_CONTEXT = None  # type: ignore[assignment]
+from agno.db.sqlite import SqliteDb
+from v1_datasources import DATASOURCES_BY_ID, DataSourceService
+from v1_scheduler import (
+    DEFAULT_MIN_INTERVAL_MINUTES,
+    DEFAULT_SCHEDULE_TIMEZONE,
+    DuplicateScheduleNameError,
+    SchedulePoller,
+    V1SkillScheduleExecutor,
+    V1SkillScheduleService,
+    describe_cron_zh,
+    validate_schedule_spec,
+)
 from v1_auth import (
     AuthConfig,
     AuthError,
@@ -212,6 +228,17 @@ def _describe_tool_progress(tool_name: str, tool_args: Any) -> tuple[str, str]:
 
     if name == "run_mysql_readonly":
         return "script", "正在执行公司业务数据只读查询"
+    if name == "run_amazon_competitor_monitor":
+        action = str(args.get("action") or "sync").strip()
+        if action == "query_trends":
+            return "script", "正在读取竞品历史趋势与异动记录"
+        if action == "discover_competitors":
+            return "script", "正在根据自有商品自动发现潜在竞品"
+        if action == "check_sources":
+            return "script", "正在核查竞品数据源连接与额度状态"
+        if action in ("list_watchlist", "manage_watchlist"):
+            return "script", "正在读取或更新竞品监控清单"
+        return "script", "正在采集竞品指标并写入轻量监控库"
     if name == "run_profit_margin_calc":
         return "script", "正在测算单品毛利与盈亏平衡指标"
     if name == "calculate_expression":
@@ -442,7 +469,7 @@ def _project_skill_spec(
 ) -> dict[str, Any]:
     agent_id = str(getattr(agent, "id", "") or getattr(agent, "name", "unknown"))
     override = (extra_metadata or {}).get(agent_id) or SKILL_METADATA_OVERRIDES.get(agent_id, {})
-    return {
+    spec = {
         "id": agent_id,
         "version": str(override.get("version", "1.0.0")),
         "name": str(getattr(agent, "name", None) or agent_id),
@@ -455,6 +482,10 @@ def _project_skill_spec(
         "attachments": override.get("attachments", None),
         "runtime": _project_runtime_policy(override.get("runtime"), platform_models),
     }
+    raw_sources = override.get("data_sources") or override.get("dataSources")
+    if isinstance(raw_sources, (list, tuple)) and raw_sources:
+        spec["data_sources"] = [str(item).strip() for item in raw_sources if str(item).strip()]
+    return spec
 
 
 def validate_inputs(
@@ -479,6 +510,9 @@ def validate_inputs(
         if not isinstance(prop, dict) or val is None:
             continue
         prop_type = prop.get("type")
+        enum_values = prop.get("enum")
+        if isinstance(enum_values, list) and enum_values and val not in enum_values:
+            return str(key)
         if prop_type == "string":
             if not isinstance(val, str):
                 return str(key)
@@ -553,6 +587,11 @@ def create_v1_app(
     lease_reap_interval_sec: float = 15.0,
     auth_service: V1AuthService | None = None,
     auth_config: dict[str, Any] | AuthConfig | None = None,
+    datasource_config_provider: Callable[[], Mapping[str, Any]] | None = None,
+    datasource_service: DataSourceService | None = None,
+    schedule_db: Any | None = None,
+    schedule_poll_interval_sec: float = 15.0,
+    schedule_min_interval_minutes: int = DEFAULT_MIN_INTERVAL_MINUTES,
 ) -> FastAPI:
     """Create the FastAPI application serving /health*, /readyz, /v1/*, and /internal/*."""
     started_at = instantiated_at or _utc_now_iso()
@@ -565,6 +604,9 @@ def create_v1_app(
     drain_timeout = max(1.0, float(graceful_drain_timeout_sec))
     lease_ttl = max(10, int(turn_lease_ttl_sec))
     reap_interval = max(1.0, float(lease_reap_interval_sec))
+    sched_poll_interval = max(0.05, float(schedule_poll_interval_sec))
+    sched_min_interval_min = max(1, int(schedule_min_interval_minutes))
+    resolved_data_dir = Path(data_dir)
 
     owns_store = store is None
     active_store: V1StoreProtocol = (
@@ -585,6 +627,24 @@ def create_v1_app(
         if event_bus is not None
         else create_event_bus(redis_url=redis_url, instance_id=resolved_instance_id)
     )
+    owns_datasources = datasource_service is None
+    active_datasources: DataSourceService = (
+        datasource_service
+        if datasource_service is not None
+        else DataSourceService(
+            config_provider=datasource_config_provider,
+            redis_url=redis_url,
+        )
+    )
+    active_schedule_db = (
+        schedule_db
+        if schedule_db is not None
+        else SqliteDb(
+            id="v1-schedule-db",
+            db_file=str(resolved_data_dir / "agno_schedules.db"),
+        )
+    )
+    active_schedules = V1SkillScheduleService(active_schedule_db)
 
     default_auth_db = Path(data_dir) / "company_v1.db"
     if auth_service is not None:
@@ -763,6 +823,21 @@ def create_v1_app(
             except Exception:
                 logger.exception("Lease reaper iteration failed on %s", resolved_instance_id)
 
+    async def _poller_dispatch(sched: Mapping[str, Any], trigger_type: str) -> dict[str, Any]:
+        return await _dispatch_schedule_execution(sched, trigger_type=trigger_type, identity=None)
+
+    schedule_executor = V1SkillScheduleExecutor(
+        service=active_schedules,
+        dispatch_fn=_poller_dispatch,
+        is_draining=lambda: draining,
+    )
+    schedule_poller = SchedulePoller(
+        db=active_schedule_db,
+        executor=schedule_executor,
+        poll_interval=sched_poll_interval,  # type: ignore[arg-type]
+        worker_id=resolved_instance_id,
+    )
+
     @asynccontextmanager
     async def _lifespan(fastapi_app: FastAPI):
         nonlocal draining
@@ -772,10 +847,12 @@ def create_v1_app(
             on_skill_reload=_handle_remote_skill_reload,
         )
         reaper_task = asyncio.create_task(_lease_reaper_loop(reaper_stop))
+        await schedule_poller.start()
         try:
             yield
         finally:
             draining = True
+            await schedule_poller.stop()
             pending_tasks = [
                 st.task
                 for st in list(active_turns.values())
@@ -799,6 +876,9 @@ def create_v1_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await reaper_task
 
+            active_schedules.close()
+            if owns_datasources:
+                active_datasources.close()
             if owns_auth:
                 await active_auth.aclose()
             if owns_bus:
@@ -812,6 +892,9 @@ def create_v1_app(
     app.state.skill_registry = registry
     app.state.instance_id = resolved_instance_id
     app.state.auth_service = active_auth
+    app.state.datasource_service = active_datasources
+    app.state.schedule_service = active_schedules
+    app.state.schedule_poller = schedule_poller
 
     def _auth_error_response(err: AuthError) -> JSONResponse:
         return _error_response(
@@ -874,6 +957,9 @@ def create_v1_app(
         state: _ActiveTurnState,
         *,
         employee_id: str,
+        schedule_id: str | None = None,
+        schedule_run_id: str | None = None,
+        datasource_override: str | None = None,
     ) -> None:
         answer_chunks: list[str] = []
         last_stage_key: tuple[str, str | None] | None = None
@@ -884,6 +970,43 @@ def create_v1_app(
         heartbeat_stop = asyncio.Event()
         heartbeat_interval = max(5.0, lease_ttl / 3.0)
         loop = asyncio.get_running_loop()
+
+        def _finish_schedule_run(final_status: str, err_msg: str | None = None) -> None:
+            if schedule_run_id and schedule_id:
+                try:
+                    active_schedules.finish_run(
+                        schedule_run_id,
+                        status=final_status,
+                        conversation_id=conversation_id,
+                        turn_id=turn_id,
+                        error_message=err_msg,
+                    )
+                except Exception:
+                    logger.exception("Failed to update schedule run %s", schedule_run_id)
+
+        def _on_datasource_usage(usage: Mapping[str, Any]) -> None:
+            try:
+                source_id = str(usage.get("source") or "").strip().lower()
+                if not source_id:
+                    return
+                api_calls = int(usage.get("api_calls") or 0)
+                quota_rem = usage.get("quota_remaining")
+                quota_int = int(quota_rem) if isinstance(quota_rem, (int, float)) else None
+                ds_status = str(usage.get("status") or "connected")
+                active_datasources.record_usage(
+                    source_id,
+                    api_calls=api_calls,
+                    quota_remaining=quota_int,
+                    status=ds_status,
+                )
+            except Exception:
+                logger.debug("Ignored datasource usage callback error", exc_info=True)
+
+        effective_ds = (
+            datasource_override
+            if datasource_override in DATASOURCES_BY_ID
+            else active_datasources.resolve_default_datasource_id(employee_id)
+        )
 
         async def _heartbeat() -> None:
             while not heartbeat_stop.is_set():
@@ -933,6 +1056,17 @@ def create_v1_app(
         progress_token = (
             _SKILL_PROGRESS_CALLBACK.set(_on_script_progress)
             if _SKILL_PROGRESS_CALLBACK is not None
+            else None
+        )
+        exec_ctx_token = (
+            _SKILL_EXECUTION_CONTEXT.set(
+                {
+                    "employee_id": employee_id,
+                    "default_datasource": effective_ds,
+                    "on_datasource_usage": _on_datasource_usage,
+                }
+            )
+            if _SKILL_EXECUTION_CONTEXT is not None
             else None
         )
 
@@ -1004,6 +1138,7 @@ def create_v1_app(
                     )
                     if failed is not None:
                         await _emit(turn_id, "terminal", {"turn": failed})
+                    _finish_schedule_run("failed", "云端技能执行失败")
                     return
 
             await _drain_progress()
@@ -1012,6 +1147,7 @@ def create_v1_app(
                 cancelled = active_store.update_turn(turn_id, status="cancelled")
                 if cancelled is not None:
                     await _emit(turn_id, "terminal", {"turn": cancelled})
+                _finish_schedule_run("cancelled", "任务已取消")
                 return
 
             full_answer = "".join(answer_chunks)
@@ -1026,11 +1162,13 @@ def create_v1_app(
             )
             if succeeded is not None:
                 await _emit(turn_id, "terminal", {"turn": succeeded})
+            _finish_schedule_run("succeeded", None)
         except asyncio.CancelledError:
             turn_finished = True
             cancelled = active_store.update_turn(turn_id, status="cancelled")
             if cancelled is not None:
                 await _emit(turn_id, "terminal", {"turn": cancelled})
+            _finish_schedule_run("cancelled", "任务已取消")
         except Exception:
             turn_finished = True
             logger.exception("Unhandled error during cloud turn %s", turn_id)
@@ -1045,8 +1183,11 @@ def create_v1_app(
             )
             if failed is not None:
                 await _emit(turn_id, "terminal", {"turn": failed})
+            _finish_schedule_run("failed", "云端技能执行失败")
         finally:
             turn_finished = True
+            if exec_ctx_token is not None and _SKILL_EXECUTION_CONTEXT is not None:
+                _SKILL_EXECUTION_CONTEXT.reset(exec_ctx_token)
             if progress_token is not None and _SKILL_PROGRESS_CALLBACK is not None:
                 _SKILL_PROGRESS_CALLBACK.reset(progress_token)
             heartbeat_stop.set()
@@ -1054,6 +1195,137 @@ def create_v1_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
             active_turns.pop(turn_id, None)
+
+    def _enrich_schedule(schedule: Mapping[str, Any]) -> dict[str, Any]:
+        snap = registry.current()
+        spec = snap.skills_by_id.get(str(schedule.get("skill_id") or ""))
+        enriched = dict(schedule)
+        enriched["cron_label"] = describe_cron_zh(str(schedule.get("cron_expr") or ""))
+        if spec is not None:
+            enriched["skill_name"] = str(spec.get("name") or schedule.get("skill_id"))
+        return enriched
+
+    async def _dispatch_schedule_execution(
+        schedule: Mapping[str, Any],
+        *,
+        trigger_type: str,
+        identity: EmployeeIdentity | None,
+    ) -> dict[str, Any]:
+        sched_id = str(schedule["id"])
+        owner_emp = str(schedule["employee_id"])
+        skill_id = str(schedule["skill_id"])
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(skill_id)
+        agent = snap.agents_by_id.get(skill_id)
+        if skill_spec is None or agent is None:
+            return active_schedules.create_run(
+                schedule_id=sched_id,
+                employee_id=owner_emp,
+                skill_id=skill_id,
+                trigger_type=trigger_type,
+                conversation_id=None,
+                turn_id=None,
+                status="failed",
+                error_message="目标技能已下架或不可用",
+            )
+
+        effective_identity = identity or EmployeeIdentity(
+            employee_id=owner_emp,
+            display_name=owner_emp,
+            auth_source="legacy_static",
+        )
+        if identity is not None and not active_auth.is_skill_authorized(
+            skill_id, skill_spec.get("_access_meta"), identity
+        ):
+            return active_schedules.create_run(
+                schedule_id=sched_id,
+                employee_id=owner_emp,
+                skill_id=skill_id,
+                trigger_type=trigger_type,
+                conversation_id=None,
+                turn_id=None,
+                status="failed",
+                error_message="当前账号无该技能使用权限",
+            )
+
+        sched_inputs = dict(schedule.get("inputs") or {})
+        ds_id = schedule.get("datasource_id")
+        schema_props = (skill_spec.get("input_schema") or {}).get("properties") or {}
+        if ds_id and "data_source" in schema_props and not sched_inputs.get("data_source"):
+            sched_inputs["data_source"] = str(ds_id)
+        resolved_model_id, resolved_effort, err_field = resolve_turn_runtime(
+            skill_spec, schedule.get("model_id"), schedule.get("reasoning_effort")
+        )
+        if err_field is not None:
+            resolved_model_id, resolved_effort, _ = resolve_turn_runtime(skill_spec, None, None)
+
+        conv = active_store.create_conversation(owner_emp, skill_spec)
+        conv_id = str(conv["id"])
+        sched_name = str(schedule.get("name") or skill_spec["name"])
+        run_title = f"{skill_spec['name']} · [定时] {sched_name[:28]}"
+        sched_msg = str(schedule.get("message") or "").strip() or f"按定时任务「{sched_name}」自动执行。"
+
+        resolved_agent = _resolve_run_agent(
+            agent,
+            model_id=resolved_model_id,
+            reasoning_effort=resolved_effort,
+            identity=effective_identity,
+        )
+        fp = hashlib.sha256(
+            json.dumps(
+                {
+                    "schedule_id": sched_id,
+                    "trigger": trigger_type,
+                    "inputs": sched_inputs,
+                    "message": sched_msg,
+                    "ts": _utc_now_iso(),
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        turn = active_store.create_turn(
+            employee_id=owner_emp,
+            conversation_id=conv_id,
+            message=sched_msg,
+            inputs=sched_inputs,
+            attachments=[],
+            egress=skill_spec["egress"],
+            idempotency_key=None,
+            request_fingerprint=fp,
+            model_id=resolved_model_id,
+            reasoning_effort=resolved_effort,
+            updated_title=run_title,
+            owner_instance_id=resolved_instance_id,
+            lease_ttl_sec=lease_ttl,
+        )
+        run_record = active_schedules.create_run(
+            schedule_id=sched_id,
+            employee_id=owner_emp,
+            skill_id=skill_id,
+            trigger_type=trigger_type,
+            conversation_id=conv_id,
+            turn_id=str(turn["id"]),
+            status="running",
+        )
+        state = _ActiveTurnState(agent=resolved_agent)
+        active_turns[str(turn["id"])] = state
+        prompt = format_agent_prompt(skill_spec, sched_msg, sched_inputs)
+        state.task = asyncio.create_task(
+            _run_turn(
+                str(turn["id"]),
+                conv_id,
+                skill_spec,
+                resolved_agent,
+                prompt,
+                state,
+                employee_id=owner_emp,
+                schedule_id=sched_id,
+                schedule_run_id=str(run_record["id"]),
+                datasource_override=str(ds_id) if ds_id else None,
+            )
+        )
+        return run_record
 
     @app.get("/health")
     @app.get("/healthz")
@@ -1528,6 +1800,12 @@ def create_v1_app(
             owner_instance_id=resolved_instance_id,
             lease_ttl_sec=lease_ttl,
         )
+        req_ds_raw = body.get("datasource_id") or normalized_inputs.get("data_source")
+        turn_ds_override: str | None = None
+        if req_ds_raw is not None:
+            ds_candidate = str(req_ds_raw).strip().lower()
+            if ds_candidate in DATASOURCES_BY_ID:
+                turn_ds_override = ds_candidate
         state = _ActiveTurnState(agent=resolved_agent)
         active_turns[turn["id"]] = state
         prompt = format_agent_prompt(skill_spec, message, normalized_inputs)
@@ -1540,6 +1818,7 @@ def create_v1_app(
                 prompt,
                 state,
                 employee_id=current_employee_id,
+                datasource_override=turn_ds_override,
             )
         )
         return JSONResponse(turn, status_code=202)
@@ -1762,6 +2041,268 @@ def create_v1_app(
                 "Content-Disposition": f'attachment; filename="{quote(meta["filename"])}"',
             },
         )
+
+    @app.get("/v1/datasources")
+    async def list_datasources(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        return JSONResponse(
+            active_datasources.list_datasources(identity.employee_id),
+            headers=_NO_STORE_HEADERS,
+        )
+
+    @app.post("/v1/datasources/{source_id}/check")
+    async def check_datasource(source_id: str, request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        live_param = (request.query_params.get("live_balance") or "true").strip().lower()
+        live_balance = live_param not in ("0", "false", "no")
+        if source_id not in DATASOURCES_BY_ID:
+            return _error_response(404, "not_found", "Data source not found")
+        try:
+            item = await asyncio.to_thread(
+                active_datasources.check_datasource,
+                source_id,
+                identity.employee_id,
+                live_balance=live_balance,
+            )
+        except ValueError as exc:
+            return _error_response(404, "not_found", str(exc))
+        return JSONResponse({"datasource": item}, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.get("/v1/schedules")
+    async def list_schedules(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        skill_id = (request.query_params.get("skill_id") or "").strip() or None
+        rows = active_schedules.list_schedules(identity.employee_id, skill_id=skill_id)
+        return JSONResponse(
+            {"schedules": [_enrich_schedule(r) for r in rows]},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    @app.post("/v1/schedules")
+    async def create_schedule(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(422, "invalid_input", "Invalid JSON payload")
+        if not isinstance(body, dict):
+            return _error_response(422, "invalid_input", "Invalid JSON payload")
+
+        skill_id = str(body.get("skill_id") or "").strip()
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(skill_id)
+        if skill_spec is None:
+            return _error_response(404, "not_found", "Skill not found")
+        if not active_auth.is_skill_authorized(skill_id, skill_spec.get("_access_meta"), identity):
+            return _error_response(403, "forbidden", "暂无该技能使用权限")
+
+        name = " ".join(str(body.get("name") or "").split()).strip()
+        if not name or len(name) > 80:
+            return _error_response(
+                422, "invalid_input", "定时任务名称长度须在 1–80 字符之间", field="name"
+            )
+
+        raw_cron = str(body.get("cron_expr") or "").strip()
+        raw_tz = str(body.get("timezone") or DEFAULT_SCHEDULE_TIMEZONE).strip()
+        try:
+            cron_expr, tz_name = validate_schedule_spec(
+                raw_cron,
+                raw_tz,
+                min_interval_minutes=sched_min_interval_min,
+            )
+        except ValueError as exc:
+            err_field = "timezone" if "时区" in str(exc) else "cron_expr"
+            return _error_response(422, "invalid_input", str(exc), field=err_field)
+
+        raw_inputs = body.get("inputs")
+        inputs: dict[str, Any] = raw_inputs if isinstance(raw_inputs, dict) else {}
+        bad_field = validate_inputs(skill_spec["input_schema"], inputs, require_mandatory=True)
+        if bad_field is not None:
+            return _error_response(422, "invalid_input", "定时任务技能参数校验未通过", field=bad_field)
+
+        normalized_inputs: dict[str, str | int | float] = {
+            str(k): v
+            for k, v in inputs.items()
+            if not isinstance(v, bool) and isinstance(v, (str, int, float))
+        }
+        req_model = body.get("model_id")
+        req_effort = body.get("reasoning_effort")
+        resolved_model, resolved_effort, runtime_err = resolve_turn_runtime(
+            skill_spec, req_model, req_effort
+        )
+        if runtime_err is not None:
+            return _error_response(
+                422, "invalid_input", "所选模型或思考深度不被该技能允许", field=runtime_err
+            )
+
+        raw_ds = body.get("datasource_id")
+        datasource_id: str | None = None
+        if raw_ds is not None and str(raw_ds).strip() not in ("", "auto"):
+            ds_candidate = str(raw_ds).strip().lower()
+            if ds_candidate not in DATASOURCES_BY_ID:
+                return _error_response(
+                    422, "invalid_input", "不支持的数据源", field="datasource_id"
+                )
+            datasource_id = ds_candidate
+
+        message = str(body.get("message") or "").strip()[:2000]
+        enabled = bool(body.get("enabled", True))
+
+        try:
+            created = active_schedules.create_schedule(
+                employee_id=identity.employee_id,
+                skill_id=skill_id,
+                name=name,
+                cron_expr=cron_expr,
+                timezone_name=tz_name,
+                inputs=normalized_inputs,
+                message=message,
+                model_id=resolved_model,
+                reasoning_effort=resolved_effort,
+                datasource_id=datasource_id,
+                enabled=enabled,
+            )
+        except DuplicateScheduleNameError as exc:
+            return _error_response(409, "conflict", str(exc), field="name")
+        return JSONResponse({"schedule": _enrich_schedule(created)}, status_code=201)
+
+    @app.patch("/v1/schedules/{schedule_id}")
+    async def update_schedule(schedule_id: str, request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        existing = active_schedules.get_schedule(identity.employee_id, schedule_id)
+        if existing is None:
+            return _error_response(404, "not_found", "Schedule not found")
+
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(422, "invalid_input", "Invalid JSON payload")
+        if not isinstance(body, dict):
+            return _error_response(422, "invalid_input", "Invalid JSON payload")
+
+        snap = registry.current()
+        skill_spec = snap.skills_by_id.get(str(existing["skill_id"]))
+        patch_kwargs: dict[str, Any] = {}
+
+        if "name" in body:
+            name = " ".join(str(body.get("name") or "").split()).strip()
+            if not name or len(name) > 80:
+                return _error_response(422, "invalid_input", "定时任务名称无效", field="name")
+            patch_kwargs["name"] = name
+
+        next_cron = str(body.get("cron_expr", existing["cron_expr"])).strip()
+        next_tz = str(body.get("timezone", existing["timezone"])).strip()
+        if "cron_expr" in body or "timezone" in body:
+            try:
+                cron_expr, tz_name = validate_schedule_spec(
+                    next_cron,
+                    next_tz,
+                    min_interval_minutes=sched_min_interval_min,
+                )
+            except ValueError as exc:
+                err_field = "timezone" if "时区" in str(exc) else "cron_expr"
+                return _error_response(422, "invalid_input", str(exc), field=err_field)
+            patch_kwargs["cron_expr"] = cron_expr
+            patch_kwargs["timezone_name"] = tz_name
+
+        if "inputs" in body:
+            raw_inputs = body.get("inputs")
+            if not isinstance(raw_inputs, dict):
+                return _error_response(422, "invalid_input", "技能参数格式无效", field="inputs")
+            if skill_spec is not None:
+                bad_field = validate_inputs(skill_spec["input_schema"], raw_inputs, require_mandatory=True)
+                if bad_field is not None:
+                    return _error_response(422, "invalid_input", "定时任务参数无效", field=bad_field)
+            patch_kwargs["inputs"] = {
+                str(k): v
+                for k, v in raw_inputs.items()
+                if not isinstance(v, bool) and isinstance(v, (str, int, float))
+            }
+
+        if "message" in body:
+            patch_kwargs["message"] = str(body.get("message") or "").strip()[:2000]
+
+        if "datasource_id" in body:
+            raw_ds = body.get("datasource_id")
+            if raw_ds is None or str(raw_ds).strip() in ("", "auto"):
+                patch_kwargs["datasource_id"] = None
+            else:
+                ds_candidate = str(raw_ds).strip().lower()
+                if ds_candidate not in DATASOURCES_BY_ID:
+                    return _error_response(
+                        422, "invalid_input", "不支持的数据源", field="datasource_id"
+                    )
+                patch_kwargs["datasource_id"] = ds_candidate
+
+        if "enabled" in body:
+            patch_kwargs["enabled"] = bool(body["enabled"])
+
+        try:
+            updated = active_schedules.update_schedule(
+                identity.employee_id, schedule_id, **patch_kwargs
+            )
+        except DuplicateScheduleNameError as exc:
+            return _error_response(409, "conflict", str(exc), field="name")
+        if updated is None:
+            return _error_response(404, "not_found", "Schedule not found")
+        return JSONResponse({"schedule": _enrich_schedule(updated)}, status_code=200)
+
+    @app.delete("/v1/schedules/{schedule_id}")
+    async def delete_schedule(schedule_id: str, request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        removed = active_schedules.delete_schedule(identity.employee_id, schedule_id)
+        if not removed:
+            return _error_response(404, "not_found", "Schedule not found")
+        return JSONResponse({"deleted": True, "id": schedule_id}, status_code=200)
+
+    @app.post("/v1/schedules/{schedule_id}/run")
+    async def trigger_schedule_now(schedule_id: str, request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        existing = active_schedules.get_schedule(identity.employee_id, schedule_id)
+        if existing is None:
+            return _error_response(404, "not_found", "Schedule not found")
+        if draining:
+            return _error_response(
+                503,
+                "unavailable",
+                "当前服务节点正在优雅下线，请重试。",
+                retryable=True,
+                headers={"Retry-After": "2"},
+            )
+        run_record = await _dispatch_schedule_execution(
+            existing, trigger_type="manual", identity=identity
+        )
+        return JSONResponse({"run": run_record}, status_code=202)
+
+    @app.get("/v1/schedules/{schedule_id}/runs")
+    async def list_schedule_runs(schedule_id: str, request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        existing = active_schedules.get_schedule(identity.employee_id, schedule_id)
+        if existing is None:
+            return _error_response(404, "not_found", "Schedule not found")
+        limit_raw = request.query_params.get("limit")
+        try:
+            limit = int(limit_raw) if limit_raw else 20
+        except ValueError:
+            return _error_response(422, "invalid_input", "Invalid limit")
+        runs = active_schedules.list_runs(identity.employee_id, schedule_id, limit=limit)
+        return JSONResponse({"runs": runs}, headers=_NO_STORE_HEADERS)
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def catch_all_not_found(full_path: str) -> Response:

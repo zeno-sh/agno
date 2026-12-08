@@ -387,6 +387,7 @@ class ErpOAuth2Config:
     password_login_enabled: bool = True
     default_tenant_id: int | None = None
     tenants: tuple[dict[str, Any], ...] = ()
+    expose_tenants: bool = False
     timeout_sec: float = 10.0
     tenant_cache_ttl_sec: int = 300
 
@@ -588,6 +589,12 @@ class AuthConfig:
             )
             raw_tenants = erp_dict.get("tenants")
             tenants_tuple = tuple(raw_tenants) if isinstance(raw_tenants, (list, tuple)) else ()
+            expose_tenants_env = _env_str("AGENTOS_ERP_EXPOSE_TENANTS")
+            expose_tenants = (
+                _parse_bool(expose_tenants_env, False)
+                if expose_tenants_env is not None
+                else _parse_bool(erp_dict.get("expose_tenants"), False)
+            )
             erp_cfg = ErpOAuth2Config(
                 base_url=base_url,
                 sso_authorize_url=sso_authorize_url,
@@ -597,6 +604,7 @@ class AuthConfig:
                 password_login_enabled=password_login_enabled,
                 default_tenant_id=default_tenant_id,
                 tenants=tenants_tuple,
+                expose_tenants=expose_tenants,
                 timeout_sec=timeout_sec,
                 tenant_cache_ttl_sec=tenant_cache_ttl_sec,
             )
@@ -864,7 +872,12 @@ class YudaoOAuth2Client:
         )
         tid = _parse_optional_int(data)
         if tid is None:
-            raise AuthError(400, "invalid_tenant", f"未找到指定的公司租户：{name}")
+            raise AuthError(
+                400,
+                "invalid_tenant",
+                f"未找到指定的公司租户：{name}",
+                field="tenant_name",
+            )
         return tid
 
     async def exchange_password(
@@ -2436,7 +2449,8 @@ class V1AuthService:
         erp_active = self.config.mode in ("hybrid", "erp_oauth2") and erp_cfg is not None
         password_enabled = bool(erp_active and erp_cfg is not None and erp_cfg.password_login_enabled)
         sso_enabled = bool(erp_active and erp_cfg is not None and erp_cfg.sso_enabled)
-        tenants = await self._get_tenants_list()
+        expose_tenants = bool(erp_active and erp_cfg is not None and erp_cfg.expose_tenants)
+        tenants = await self._get_tenants_list() if expose_tenants else []
         return {
             "mode": self.config.mode,
             "password_login_enabled": password_enabled,
@@ -2447,7 +2461,7 @@ class V1AuthService:
             "sso_client_id": erp_cfg.client_id if (erp_active and erp_cfg is not None) else None,
             "sso_scope": erp_cfg.scopes if (erp_active and erp_cfg is not None) else None,
             "default_tenant_id": (
-                erp_cfg.default_tenant_id if (erp_active and erp_cfg is not None) else None
+                erp_cfg.default_tenant_id if (expose_tenants and erp_cfg is not None) else None
             ),
             "tenants": tenants,
         }
@@ -2494,8 +2508,8 @@ class V1AuthService:
         raise AuthError(
             422,
             "invalid_input",
-            "请先选择或填写公司租户。",
-            field="tenant_id",
+            "请填写租户名称。",
+            field="tenant_name",
         )
 
     def _issue_new_session(

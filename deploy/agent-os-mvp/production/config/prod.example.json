@@ -15,12 +15,9 @@
       "client_secret": "REPLACE_WITH_ERP_OAUTH2_CLIENT_SECRET",
       "scopes": "user.read",
       "password_login_enabled": true,
-      "default_tenant_id": 1,
-      "tenants": [
-        { "id": 1, "name": "st" },
-        { "id": 202, "name": "斯域电商" },
-        { "id": 204, "name": "starLY" }
-      ],
+      "expose_tenants": false,
+      "default_tenant_id": null,
+      "tenants": [],
       "timeout_sec": 10.0,
       "tenant_cache_ttl_sec": 300
     },
@@ -105,7 +102,19 @@
       "tool_call_limit": 6
     }
   },
+  "default_datasource": "sellersprite",
+  "datasources": {
+    "sellersprite": {
+      "plan_name": "Pro 月付",
+      "monthly_quota": 4000
+    },
+    "sorftime": {}
+  },
   "secrets": {
-    "EXAMPLE_PRIVATE_SKILL_API_KEY": "<CHANGE_ME_SKILL_SECRET>"
+    "EXAMPLE_PRIVATE_SKILL_API_KEY": "<CHANGE_ME_SKILL_SECRET>",
+    "SELLERSPRITE_KEY": "<CHANGE_ME_SELLERSPRITE_API_KEY>",
+    "SORFTIME_ACCOUNT_SK": "<CHANGE_ME_SORFTIME_ACCOUNT_SK>",
+    "COMPETITOR_DB_URL": "postgresql://competitor_monitor_app:<CHANGE_ME_COMPETITOR_DB_PASSWORD>@postgres:5432/agentos_prod",
+    "COMPETITOR_DB_SCHEMA": "competitor_monitor"
   }
 }
