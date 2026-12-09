@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import socket
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -164,6 +165,48 @@ SKILL_METADATA_OVERRIDES: dict[str, dict[str, Any]] = {
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _extract_event_metrics(ev: Any) -> dict[str, int] | None:
+    """Extract normalized LLM token counters from an Agno stream event's ``metrics`` payload."""
+    metrics_obj = ev.get("metrics") if isinstance(ev, Mapping) else getattr(ev, "metrics", None)
+    if metrics_obj is None:
+        return None
+
+    def _read_int(field_name: str) -> int:
+        raw = (
+            metrics_obj.get(field_name)
+            if isinstance(metrics_obj, Mapping)
+            else getattr(metrics_obj, field_name, 0)
+        )
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return 0
+        return max(0, int(raw))
+
+    input_tokens = _read_int("input_tokens")
+    output_tokens = _read_int("output_tokens")
+    reasoning_tokens = _read_int("reasoning_tokens")
+    cache_read_tokens = _read_int("cache_read_tokens")
+    cache_write_tokens = _read_int("cache_write_tokens")
+    raw_total = _read_int("total_tokens")
+    total_tokens = raw_total if raw_total > 0 else (input_tokens + output_tokens)
+    if (
+        total_tokens == 0
+        and input_tokens == 0
+        and output_tokens == 0
+        and reasoning_tokens == 0
+        and cache_read_tokens == 0
+        and cache_write_tokens == 0
+    ):
+        return None
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "total_tokens": total_tokens,
+    }
 
 
 def _sanitize_filename(raw: str) -> str:
@@ -627,6 +670,14 @@ def create_v1_app(
         if event_bus is not None
         else create_event_bus(redis_url=redis_url, instance_id=resolved_instance_id)
     )
+    def _durable_datasource_month_usage(month_key: str) -> Mapping[str, int]:
+        if hasattr(active_store, "summarize_usage"):
+            summary = active_store.summarize_usage(month_prefix=month_key)
+            ds_totals = summary.get("datasources")
+            if isinstance(ds_totals, Mapping):
+                return ds_totals
+        return {}
+
     owns_datasources = datasource_service is None
     active_datasources: DataSourceService = (
         datasource_service
@@ -634,8 +685,11 @@ def create_v1_app(
         else DataSourceService(
             config_provider=datasource_config_provider,
             redis_url=redis_url,
+            durable_usage_provider=_durable_datasource_month_usage,
         )
     )
+    if getattr(active_datasources, "_durable_usage_provider", None) is None:
+        active_datasources._durable_usage_provider = _durable_datasource_month_usage
     active_schedule_db = (
         schedule_db
         if schedule_db is not None
@@ -957,6 +1011,8 @@ def create_v1_app(
         state: _ActiveTurnState,
         *,
         employee_id: str,
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
         schedule_id: str | None = None,
         schedule_run_id: str | None = None,
         datasource_override: str | None = None,
@@ -970,6 +1026,17 @@ def create_v1_app(
         heartbeat_stop = asyncio.Event()
         heartbeat_interval = max(5.0, lease_ttl / 3.0)
         loop = asyncio.get_running_loop()
+        turn_tokens: dict[str, int] = {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+        }
+        has_token_metrics = False
+        turn_ds_lock = threading.Lock()
+        turn_ds_map: dict[str, dict[str, Any]] = {}
 
         def _finish_schedule_run(final_status: str, err_msg: str | None = None) -> None:
             if schedule_run_id and schedule_id:
@@ -989,18 +1056,121 @@ def create_v1_app(
                 source_id = str(usage.get("source") or "").strip().lower()
                 if not source_id:
                     return
-                api_calls = int(usage.get("api_calls") or 0)
+                api_calls = max(0, int(usage.get("api_calls") or 0))
+                raw_consumed = usage.get("consumed")
+                consumed = (
+                    max(0, int(raw_consumed))
+                    if not isinstance(raw_consumed, bool) and isinstance(raw_consumed, (int, float))
+                    else api_calls
+                )
+                default_unit = "积分" if source_id == "sorftime" else "次"
+                unit = str(usage.get("unit") or default_unit).strip() or default_unit
                 quota_rem = usage.get("quota_remaining")
-                quota_int = int(quota_rem) if isinstance(quota_rem, (int, float)) else None
+                quota_int = (
+                    int(quota_rem)
+                    if not isinstance(quota_rem, bool) and isinstance(quota_rem, (int, float))
+                    else None
+                )
                 ds_status = str(usage.get("status") or "connected")
                 active_datasources.record_usage(
                     source_id,
+                    consumed=consumed,
                     api_calls=api_calls,
                     quota_remaining=quota_int,
                     status=ds_status,
                 )
+                with turn_ds_lock:
+                    entry = turn_ds_map.get(source_id)
+                    if entry is None:
+                        entry = {
+                            "source": source_id,
+                            "unit": unit,
+                            "consumed": 0,
+                            "api_calls": 0,
+                            "_breakdown": {},
+                        }
+                        turn_ds_map[source_id] = entry
+                    entry["unit"] = unit
+                    entry["consumed"] = int(entry["consumed"]) + consumed
+                    entry["api_calls"] = int(entry["api_calls"]) + api_calls
+                    if quota_int is not None:
+                        entry["quota_remaining"] = quota_int
+                    raw_bd = usage.get("breakdown")
+                    if isinstance(raw_bd, Sequence) and not isinstance(raw_bd, (str, bytes)):
+                        bd_map: dict[str, dict[str, Any]] = entry["_breakdown"]
+                        for item in raw_bd:
+                            if not isinstance(item, Mapping):
+                                continue
+                            ep = str(item.get("endpoint") or "").strip()
+                            if not ep:
+                                continue
+                            ep_calls = max(0, int(item.get("calls") or 0))
+                            ep_consumed = max(0, int(item.get("consumed") or 0))
+                            existing_ep = bd_map.get(ep)
+                            if existing_ep is None:
+                                bd_map[ep] = {
+                                    "endpoint": ep,
+                                    "calls": ep_calls,
+                                    "consumed": ep_consumed,
+                                }
+                            else:
+                                existing_ep["calls"] += ep_calls
+                                existing_ep["consumed"] += ep_consumed
             except Exception:
                 logger.debug("Ignored datasource usage callback error", exc_info=True)
+
+        def _finalize_turn_usage() -> dict[str, Any] | None:
+            with turn_ds_lock:
+                ds_list: list[dict[str, Any]] = []
+                for entry in turn_ds_map.values():
+                    item: dict[str, Any] = {
+                        "source": entry["source"],
+                        "unit": entry["unit"],
+                        "consumed": int(entry["consumed"]),
+                        "api_calls": int(entry["api_calls"]),
+                    }
+                    if "quota_remaining" in entry:
+                        item["quota_remaining"] = int(entry["quota_remaining"])
+                    bd_map: dict[str, dict[str, Any]] = entry.get("_breakdown") or {}
+                    if bd_map:
+                        item["breakdown"] = list(bd_map.values())
+                    ds_list.append(item)
+            if not has_token_metrics and not ds_list:
+                return None
+            payload: dict[str, Any] = {
+                "tokens": dict(turn_tokens),
+                "datasources": ds_list,
+            }
+            if hasattr(active_store, "record_turn_usage"):
+                try:
+                    active_store.record_turn_usage(
+                        turn_id=turn_id,
+                        conversation_id=conversation_id,
+                        employee_id=employee_id,
+                        skill_id=str(skill_spec.get("id") or ""),
+                        schedule_id=schedule_id,
+                        model_id=model_id,
+                        reasoning_effort=reasoning_effort,
+                        tokens=turn_tokens,
+                        datasources=ds_list,
+                    )
+                except Exception:
+                    logger.warning("Failed to persist turn usage ledger for %s", turn_id, exc_info=True)
+            return payload
+
+        def _safe_update_turn(**update_kwargs: Any) -> dict[str, Any] | None:
+            try:
+                return active_store.update_turn(turn_id, **update_kwargs)
+            except Exception:
+                if "usage" in update_kwargs:
+                    logger.warning(
+                        "Failed to persist turn %s with usage; retrying without usage",
+                        turn_id,
+                        exc_info=True,
+                    )
+                    fallback_kwargs = {k: v for k, v in update_kwargs.items() if k != "usage"}
+                    return active_store.update_turn(turn_id, **fallback_kwargs)
+                raise
 
         effective_ds = (
             datasource_override
@@ -1090,6 +1260,13 @@ def create_v1_app(
                     state.cancel_event.set()
                     break
                 ev_type = str(getattr(ev, "event", "") or "")
+                ev_metrics = _extract_event_metrics(ev)
+                if ev_metrics is not None and (
+                    ev_type == "RunCompleted"
+                    or ev_metrics["total_tokens"] >= turn_tokens["total_tokens"]
+                ):
+                    turn_tokens = ev_metrics
+                    has_token_metrics = True
                 if ev_type == "RunStarted":
                     await emit_stage("model", "正在理解需求并规划处理步骤")
                 elif ev_type == "ModelRequestStarted":
@@ -1127,14 +1304,15 @@ def create_v1_app(
                     )
                     await _drain_progress()
                     turn_finished = True
-                    failed = active_store.update_turn(
-                        turn_id,
+                    turn_usage = _finalize_turn_usage()
+                    failed = _safe_update_turn(
                         status="failed",
                         error={
                             "code": "unavailable",
                             "message": "云端技能执行失败，请稍后重试。",
                             "retryable": True,
                         },
+                        usage=turn_usage,
                     )
                     if failed is not None:
                         await _emit(turn_id, "terminal", {"turn": failed})
@@ -1143,8 +1321,12 @@ def create_v1_app(
 
             await _drain_progress()
             turn_finished = True
+            turn_usage = _finalize_turn_usage()
             if state.cancel_event.is_set():
-                cancelled = active_store.update_turn(turn_id, status="cancelled")
+                cancelled = _safe_update_turn(
+                    status="cancelled",
+                    usage=turn_usage,
+                )
                 if cancelled is not None:
                     await _emit(turn_id, "terminal", {"turn": cancelled})
                 _finish_schedule_run("cancelled", "任务已取消")
@@ -1155,31 +1337,36 @@ def create_v1_app(
                 full_answer = final_fallback_content
                 await _emit(turn_id, "delta", {"text": full_answer})
 
-            succeeded = active_store.update_turn(
-                turn_id,
+            succeeded = _safe_update_turn(
                 status="succeeded",
                 answer=full_answer,
+                usage=turn_usage,
             )
             if succeeded is not None:
                 await _emit(turn_id, "terminal", {"turn": succeeded})
             _finish_schedule_run("succeeded", None)
         except asyncio.CancelledError:
             turn_finished = True
-            cancelled = active_store.update_turn(turn_id, status="cancelled")
+            turn_usage = _finalize_turn_usage()
+            cancelled = _safe_update_turn(
+                status="cancelled",
+                usage=turn_usage,
+            )
             if cancelled is not None:
                 await _emit(turn_id, "terminal", {"turn": cancelled})
             _finish_schedule_run("cancelled", "任务已取消")
         except Exception:
             turn_finished = True
             logger.exception("Unhandled error during cloud turn %s", turn_id)
-            failed = active_store.update_turn(
-                turn_id,
+            turn_usage = _finalize_turn_usage()
+            failed = _safe_update_turn(
                 status="failed",
                 error={
                     "code": "unavailable",
                     "message": "云端技能执行失败，请稍后重试。",
                     "retryable": True,
                 },
+                usage=turn_usage,
             )
             if failed is not None:
                 await _emit(turn_id, "terminal", {"turn": failed})
@@ -1320,6 +1507,8 @@ def create_v1_app(
                 prompt,
                 state,
                 employee_id=owner_emp,
+                model_id=resolved_model_id,
+                reasoning_effort=resolved_effort,
                 schedule_id=sched_id,
                 schedule_run_id=str(run_record["id"]),
                 datasource_override=str(ds_id) if ds_id else None,
@@ -1818,6 +2007,8 @@ def create_v1_app(
                 prompt,
                 state,
                 employee_id=current_employee_id,
+                model_id=resolved_model_id,
+                reasoning_effort=resolved_effort,
                 datasource_override=turn_ds_override,
             )
         )
@@ -2071,6 +2262,60 @@ def create_v1_app(
         except ValueError as exc:
             return _error_response(404, "not_found", str(exc))
         return JSONResponse({"datasource": item}, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.get("/v1/usage/summary")
+    async def get_usage_summary(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        raw_month = (request.query_params.get("month") or "").strip()
+        if raw_month and not re.fullmatch(r"\d{4}-\d{2}", raw_month):
+            return _error_response(
+                422,
+                "invalid_input",
+                "月份格式无效，应为 YYYY-MM",
+                field="month",
+                headers=_NO_STORE_HEADERS,
+            )
+        month_prefix = raw_month or datetime.now(timezone.utc).strftime("%Y-%m")
+        summary: dict[str, Any] | None = None
+        if hasattr(active_store, "summarize_usage"):
+            try:
+                summary = active_store.summarize_usage(
+                    employee_id=identity.employee_id,
+                    month_prefix=month_prefix,
+                )
+            except Exception:
+                logger.warning("summarize_usage raised unexpectedly; returning zeroed summary", exc_info=True)
+        if summary is None:
+            summary = {
+                "month": month_prefix,
+                "turns": 0,
+                "tokens": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 0,
+                },
+                "datasources": {
+                    "sellersprite_calls": 0,
+                    "sorftime_credits": 0,
+                    "sorftime_calls": 0,
+                },
+                "by_skill": [],
+            }
+        snap = registry.current()
+        enriched_skills: list[dict[str, Any]] = []
+        for item in summary.get("by_skill", []):
+            row = dict(item)
+            spec = snap.skills_by_id.get(str(row.get("skill_id") or ""))
+            if spec is not None and spec.get("name"):
+                row["skill_name"] = str(spec["name"])
+            enriched_skills.append(row)
+        summary["by_skill"] = enriched_skills
+        return JSONResponse(summary, status_code=200, headers=_NO_STORE_HEADERS)
 
     @app.get("/v1/schedules")
     async def list_schedules(request: Request) -> Response:

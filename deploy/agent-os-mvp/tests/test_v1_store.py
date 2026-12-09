@@ -635,8 +635,227 @@ class TestPostgresV1StoreAndFactory(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS company_v1.turns", ddl)
         self.assertIn("CREATE TABLE IF NOT EXISTS company_v1.turn_events", ddl)
         self.assertIn("CREATE TABLE IF NOT EXISTS company_v1.artifacts", ddl)
+        self.assertIn("CREATE TABLE IF NOT EXISTS company_v1.usage_ledger", ddl)
         self.assertIn("idx_turns_conv_idem", ddl)
         self.assertIn("idx_turns_active_lease", ddl)
+        self.assertIn("idx_usage_ledger_emp_created", ddl)
+
+    def test_postgres_v1_store_usage_ledger_and_turn_usage_persistence(self) -> None:
+        engine = _new_shared_sqlite_engine()
+        store = PostgresV1Store(
+            artifacts_dir=self.tmp_dir / "pg_usage_artifacts",
+            schema=None,
+            auto_migrate=True,
+            engine=engine,
+        )
+        try:
+            conv = store.create_conversation("t1:u88", SAMPLE_SKILL_SPEC)
+            turn = store.create_turn(
+                employee_id="t1:u88",
+                conversation_id=conv["id"],
+                message="测算",
+                inputs={"expression": "1+2"},
+                attachments=[],
+                egress="byok_allowed",
+                idempotency_key="idem-usage-1",
+                request_fingerprint="fp-usage-1",
+                model_id="glm-5.3",
+                reasoning_effort="low",
+            )
+            usage_snapshot = {
+                "tokens": {
+                    "input_tokens": 1200,
+                    "output_tokens": 350,
+                    "reasoning_tokens": 90,
+                    "cache_read_tokens": 400,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 1550,
+                },
+                "datasources": [
+                    {
+                        "source": "sorftime",
+                        "unit": "积分",
+                        "consumed": 15,
+                        "api_calls": 3,
+                        "quota_remaining": 24800,
+                        "breakdown": [
+                            {"endpoint": "ProductRequest", "calls": 3, "consumed": 15},
+                        ],
+                    }
+                ],
+            }
+            updated = store.update_turn(
+                turn["id"],
+                status="succeeded",
+                answer="3",
+                usage=usage_snapshot,
+            )
+            assert updated is not None
+            self.assertEqual(updated["usage"], usage_snapshot)
+            store.record_turn_usage(
+                turn_id=turn["id"],
+                conversation_id=conv["id"],
+                employee_id="t1:u88",
+                skill_id="calculator-agent",
+                schedule_id="sched-1",
+                model_id="glm-5.3",
+                reasoning_effort="low",
+                tokens=usage_snapshot["tokens"],
+                datasources=usage_snapshot["datasources"],
+                created_at="2026-12-08T10:00:00Z",
+            )
+            summary = store.summarize_usage(employee_id="t1:u88", month_prefix="2026-12")
+            self.assertEqual(summary["turns"], 1)
+            self.assertEqual(summary["tokens"]["total_tokens"], 1550)
+            self.assertEqual(summary["datasources"]["sorftime_credits"], 15)
+            self.assertEqual(summary["datasources"]["sorftime_calls"], 3)
+            self.assertEqual(summary["datasources"]["sellersprite_calls"], 0)
+            self.assertEqual(summary["by_skill"][0]["skill_id"], "calculator-agent")
+        finally:
+            store.close()
+            engine.dispose()
+
+    def test_postgres_v1_store_self_heals_and_degrades_on_legacy_001_schema(self) -> None:
+        legacy_ddl = [
+            """
+            CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                employee_id TEXT NOT NULL,
+                skill_id TEXT NOT NULL,
+                skill_version TEXT NOT NULL,
+                title TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_turn_status TEXT
+            )
+            """,
+            """
+            CREATE TABLE turns (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations (id) ON DELETE CASCADE,
+                employee_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                inputs_json TEXT NOT NULL DEFAULT '{}',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                answer TEXT,
+                artifacts_json TEXT NOT NULL DEFAULT '[]',
+                egress TEXT NOT NULL,
+                pending_input_json TEXT,
+                error_json TEXT,
+                idempotency_key TEXT,
+                request_fingerprint TEXT,
+                model_id TEXT,
+                reasoning_effort TEXT,
+                owner_instance_id TEXT,
+                lease_expires_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """,
+        ]
+
+        # Case 1: DB user lacks DDL privileges -> update_turn & summarize_usage still succeed cleanly
+        engine_restricted = _new_shared_sqlite_engine()
+        with engine_restricted.begin() as conn:
+            for stmt in legacy_ddl:
+                conn.execute(text(stmt))
+        store_restricted = PostgresV1Store(
+            artifacts_dir=self.tmp_dir / "pg_restricted_artifacts",
+            schema=None,
+            auto_migrate=False,
+            engine=engine_restricted,
+        )
+        try:
+            with patch.object(store_restricted, "ensure_usage_schema", return_value=False):
+                conv = store_restricted.create_conversation("t1:u88", SAMPLE_SKILL_SPEC)
+                turn = store_restricted.create_turn(
+                    employee_id="t1:u88",
+                    conversation_id=conv["id"],
+                    message="晨报",
+                    inputs={},
+                    attachments=[],
+                    egress="byok_allowed",
+                    idempotency_key="idem-legacy-1",
+                    request_fingerprint="fp-legacy-1",
+                )
+                done = store_restricted.update_turn(
+                    turn["id"],
+                    status="succeeded",
+                    answer="亚马逊竞品监控晨报正文",
+                    usage={"tokens": {"total_tokens": 900}, "datasources": []},
+                )
+                self.assertIsNotNone(done)
+                assert done is not None
+                self.assertEqual(done["status"], "succeeded")
+                self.assertEqual(done["answer"], "亚马逊竞品监控晨报正文")
+                degraded_summary = store_restricted.summarize_usage(
+                    employee_id="t1:u88", month_prefix="2026-12"
+                )
+                self.assertEqual(degraded_summary["turns"], 0)
+                self.assertEqual(degraded_summary["tokens"]["total_tokens"], 0)
+        finally:
+            store_restricted.close()
+            engine_restricted.dispose()
+
+        # Case 2: DB user owns schema -> auto_migrate=False lazily self-heals usage_json & usage_ledger
+        engine_heal = _new_shared_sqlite_engine()
+        with engine_heal.begin() as conn:
+            for stmt in legacy_ddl:
+                conn.execute(text(stmt))
+        store_heal = PostgresV1Store(
+            artifacts_dir=self.tmp_dir / "pg_heal_artifacts",
+            schema=None,
+            auto_migrate=False,
+            engine=engine_heal,
+        )
+        try:
+            conv = store_heal.create_conversation("t1:u88", SAMPLE_SKILL_SPEC)
+            turn = store_heal.create_turn(
+                employee_id="t1:u88",
+                conversation_id=conv["id"],
+                message="晨报",
+                inputs={},
+                attachments=[],
+                egress="byok_allowed",
+                idempotency_key="idem-heal-1",
+                request_fingerprint="fp-heal-1",
+            )
+            usage_payload = {
+                "tokens": {
+                    "input_tokens": 500,
+                    "output_tokens": 200,
+                    "reasoning_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "total_tokens": 700,
+                },
+                "datasources": [],
+            }
+            done = store_heal.update_turn(
+                turn["id"],
+                status="succeeded",
+                answer="自愈落库成功",
+                usage=usage_payload,
+            )
+            assert done is not None
+            self.assertEqual(done["status"], "succeeded")
+            self.assertEqual(done["usage"], usage_payload)
+            store_heal.record_turn_usage(
+                turn_id=turn["id"],
+                conversation_id=conv["id"],
+                employee_id="t1:u88",
+                skill_id="calculator-agent",
+                tokens=usage_payload["tokens"],
+                datasources=[],
+                created_at="2026-12-09T07:00:00Z",
+            )
+            healed_summary = store_heal.summarize_usage(
+                employee_id="t1:u88", month_prefix="2026-12"
+            )
+            self.assertEqual(healed_summary["turns"], 1)
+            self.assertEqual(healed_summary["tokens"]["total_tokens"], 700)
+        finally:
+            store_heal.close()
+            engine_heal.dispose()
 
     def test_create_v1_store_routing_and_pool_pre_ping(self) -> None:
         # 1. Default empty store_url -> SqliteV1Store under data_dir/company_v1.db
@@ -783,6 +1002,33 @@ class TestProductionMigrationSql(unittest.TestCase):
             }
             self.assertIn("idx_turns_conv_idem", indexes)
             self.assertIn("idx_turns_active_lease", indexes)
+
+            # Verify incremental 004_usage_ledger_pg.sql migration against existing 001 schema
+            mig_004_path = MVP_ROOT / "production" / "migrations" / "004_usage_ledger_pg.sql"
+            self.assertTrue(mig_004_path.is_file(), f"Missing {mig_004_path}")
+            sql_004 = mig_004_path.read_text(encoding="utf-8")
+            self.assertIn("CREATE TABLE IF NOT EXISTS company_v1.usage_ledger", sql_004)
+            self.assertIn("ADD COLUMN IF NOT EXISTS usage_json TEXT", sql_004)
+            self.assertIn("COMMENT ON TABLE company_v1.usage_ledger", sql_004)
+            exec_004 = "\n".join(
+                line for line in sql_004.splitlines() if not line.lstrip().startswith("--")
+            )
+            self.assertNotIn("agentos", exec_004.lower())
+            for raw_stmt in exec_004.split(";"):
+                stmt = raw_stmt.strip()
+                if not stmt or stmt.upper() in ("BEGIN", "COMMIT") or stmt.upper().startswith("COMMENT ON"):
+                    continue
+                portable = stmt.replace("company_v1.", "").replace(
+                    "ADD COLUMN IF NOT EXISTS", "ADD COLUMN"
+                )
+                sqlite_conn.execute(portable)
+            tables_after = {
+                row[0]
+                for row in sqlite_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertIn("usage_ledger", tables_after)
         finally:
             sqlite_conn.close()
 

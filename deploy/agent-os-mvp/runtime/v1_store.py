@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -19,7 +20,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Protocol, runtime_checkable
+from typing import Any, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 from uuid import uuid4
 
 from sqlalchemy import create_engine, text
@@ -31,6 +32,29 @@ ACTIVE_TURN_STATUSES: tuple[str, ...] = ("queued", "running", "cancel_requested"
 SAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f<>:\"|?*\\/]+")
 SCHEMA_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 RESERVED_SCHEMAS = frozenset({"agentos"})
+
+logger = logging.getLogger(__name__)
+
+
+def _empty_usage_summary(month_prefix: str) -> dict[str, Any]:
+    return {
+        "month": month_prefix,
+        "turns": 0,
+        "tokens": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "total_tokens": 0,
+        },
+        "datasources": {
+            "sellersprite_calls": 0,
+            "sorftime_credits": 0,
+            "sorftime_calls": 0,
+        },
+        "by_skill": [],
+    }
 
 REAPED_TURN_ERROR: dict[str, Any] = {
     "code": "unavailable",
@@ -156,7 +180,83 @@ def _mapping_to_turn(row: Mapping[str, Any]) -> dict[str, Any]:
         turn["model_id"] = row["model_id"]
     if "reasoning_effort" in keys and row["reasoning_effort"] is not None:
         turn["reasoning_effort"] = row["reasoning_effort"]
+    if "usage_json" in keys and row["usage_json"] is not None:
+        turn["usage"] = _parse_json(row["usage_json"])
     return turn
+
+
+def _normalize_usage_ledger_fields(
+    tokens: Mapping[str, Any] | None,
+    datasources: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    tok = tokens if isinstance(tokens, Mapping) else {}
+    input_tokens = max(0, int(tok.get("input_tokens") or 0))
+    output_tokens = max(0, int(tok.get("output_tokens") or 0))
+    reasoning_tokens = max(0, int(tok.get("reasoning_tokens") or 0))
+    cache_read_tokens = max(0, int(tok.get("cache_read_tokens") or 0))
+    cache_write_tokens = max(0, int(tok.get("cache_write_tokens") or 0))
+    raw_total = int(tok.get("total_tokens") or 0)
+    total_tokens = max(0, raw_total if raw_total > 0 else (input_tokens + output_tokens))
+
+    sellersprite_calls = 0
+    sorftime_credits = 0
+    sorftime_calls = 0
+    clean_ds: list[dict[str, Any]] = []
+    for item in datasources or ():
+        if not isinstance(item, Mapping):
+            continue
+        source = str(item.get("source") or "").strip().lower()
+        if not source:
+            continue
+        api_calls = max(0, int(item.get("api_calls") or 0))
+        raw_consumed = item.get("consumed")
+        consumed = max(0, int(raw_consumed)) if isinstance(raw_consumed, (int, float)) else api_calls
+        default_unit = "积分" if source == "sorftime" else "次"
+        unit = str(item.get("unit") or default_unit).strip() or default_unit
+        if source == "sellersprite":
+            sellersprite_calls += consumed
+        elif source == "sorftime":
+            sorftime_credits += consumed
+            sorftime_calls += api_calls
+        ds_entry: dict[str, Any] = {
+            "source": source,
+            "unit": unit,
+            "consumed": consumed,
+            "api_calls": api_calls,
+        }
+        quota_rem = item.get("quota_remaining")
+        if isinstance(quota_rem, (int, float)):
+            ds_entry["quota_remaining"] = int(quota_rem)
+        raw_breakdown = item.get("breakdown")
+        if isinstance(raw_breakdown, Sequence) and not isinstance(raw_breakdown, (str, bytes)):
+            clean_bd: list[dict[str, Any]] = []
+            for bd in raw_breakdown:
+                if not isinstance(bd, Mapping):
+                    continue
+                ep = str(bd.get("endpoint") or "").strip()
+                if not ep:
+                    continue
+                clean_bd.append({
+                    "endpoint": ep,
+                    "calls": max(0, int(bd.get("calls") or 0)),
+                    "consumed": max(0, int(bd.get("consumed") or 0)),
+                })
+            if clean_bd:
+                ds_entry["breakdown"] = clean_bd
+        clean_ds.append(ds_entry)
+
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "cache_read_tokens": cache_read_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "total_tokens": total_tokens,
+        "sellersprite_calls": sellersprite_calls,
+        "sorftime_credits": sorftime_credits,
+        "sorftime_calls": sorftime_calls,
+        "datasources_json": json.dumps(clean_ds, ensure_ascii=False),
+    }
 
 
 @runtime_checkable
@@ -210,7 +310,30 @@ class V1StoreProtocol(Protocol):
         answer: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         error: dict[str, Any] | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None: ...
+
+    def record_turn_usage(
+        self,
+        *,
+        turn_id: str,
+        conversation_id: str,
+        employee_id: str,
+        skill_id: str,
+        schedule_id: str | None = None,
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
+        tokens: Mapping[str, Any] | None = None,
+        datasources: Sequence[Mapping[str, Any]] | None = None,
+        created_at: str | None = None,
+    ) -> None: ...
+
+    def summarize_usage(
+        self,
+        *,
+        employee_id: str | None = None,
+        month_prefix: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def append_event(
         self, turn_id: str, event_type: str, data: dict[str, Any]
@@ -317,6 +440,7 @@ class SqliteV1Store:
                     request_fingerprint TEXT,
                     model_id TEXT,
                     reasoning_effort TEXT,
+                    usage_json TEXT,
                     owner_instance_id TEXT,
                     lease_expires_at TEXT,
                     created_at TEXT NOT NULL
@@ -330,6 +454,7 @@ class SqliteV1Store:
             for col_name in (
                 "model_id",
                 "reasoning_effort",
+                "usage_json",
                 "owner_instance_id",
                 "lease_expires_at",
             ):
@@ -388,6 +513,48 @@ class SqliteV1Store:
                 """
                 CREATE INDEX IF NOT EXISTS idx_artifacts_emp_created
                 ON artifacts (employee_id, created_at DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS usage_ledger (
+                    turn_id TEXT PRIMARY KEY REFERENCES turns (id) ON DELETE CASCADE,
+                    conversation_id TEXT NOT NULL,
+                    employee_id TEXT NOT NULL,
+                    skill_id TEXT NOT NULL,
+                    schedule_id TEXT,
+                    model_id TEXT,
+                    reasoning_effort TEXT,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    sellersprite_calls INTEGER NOT NULL DEFAULT 0,
+                    sorftime_credits INTEGER NOT NULL DEFAULT 0,
+                    sorftime_calls INTEGER NOT NULL DEFAULT 0,
+                    datasources_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_emp_created
+                ON usage_ledger (employee_id, created_at DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                ON usage_ledger (created_at DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_skill_created
+                ON usage_ledger (skill_id, created_at DESC)
                 """
             )
 
@@ -598,6 +765,7 @@ class SqliteV1Store:
         answer: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         error: dict[str, Any] | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         now = _utc_now_iso()
         is_terminal = status in TERMINAL_STATUSES
@@ -616,24 +784,30 @@ class SqliteV1Store:
             next_error_json = (
                 None if error is None else json.dumps(error, ensure_ascii=False)
             )
+            next_usage_json = (
+                row["usage_json"]
+                if usage is None
+                else json.dumps(usage, ensure_ascii=False)
+            )
             if is_terminal:
                 self._conn.execute(
                     """
                     UPDATE turns
                     SET status = ?, answer = ?, artifacts_json = ?, error_json = ?,
-                        pending_input_json = NULL, owner_instance_id = NULL, lease_expires_at = NULL
+                        usage_json = ?, pending_input_json = NULL, owner_instance_id = NULL, lease_expires_at = NULL
                     WHERE id = ?
                     """,
-                    (status, next_answer, next_artifacts_json, next_error_json, turn_id),
+                    (status, next_answer, next_artifacts_json, next_error_json, next_usage_json, turn_id),
                 )
             else:
                 self._conn.execute(
                     """
                     UPDATE turns
-                    SET status = ?, answer = ?, artifacts_json = ?, error_json = ?, pending_input_json = NULL
+                    SET status = ?, answer = ?, artifacts_json = ?, error_json = ?,
+                        usage_json = ?, pending_input_json = NULL
                     WHERE id = ?
                     """,
-                    (status, next_answer, next_artifacts_json, next_error_json, turn_id),
+                    (status, next_answer, next_artifacts_json, next_error_json, next_usage_json, turn_id),
                 )
             self._conn.execute(
                 "UPDATE conversations SET updated_at = ?, last_turn_status = ? WHERE id = ?",
@@ -839,6 +1013,151 @@ class SqliteV1Store:
                     reaped.append(turn_dict)
         return reaped
 
+    def record_turn_usage(
+        self,
+        *,
+        turn_id: str,
+        conversation_id: str,
+        employee_id: str,
+        skill_id: str,
+        schedule_id: str | None = None,
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
+        tokens: Mapping[str, Any] | None = None,
+        datasources: Sequence[Mapping[str, Any]] | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        norm = _normalize_usage_ledger_fields(tokens, datasources)
+        ts = _normalize_iso_utc(created_at) if created_at else _utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO usage_ledger (
+                    turn_id, conversation_id, employee_id, skill_id, schedule_id,
+                    model_id, reasoning_effort,
+                    input_tokens, output_tokens, reasoning_tokens,
+                    cache_read_tokens, cache_write_tokens, total_tokens,
+                    sellersprite_calls, sorftime_credits, sorftime_calls,
+                    datasources_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (turn_id) DO UPDATE SET
+                    schedule_id = COALESCE(excluded.schedule_id, usage_ledger.schedule_id),
+                    model_id = COALESCE(excluded.model_id, usage_ledger.model_id),
+                    reasoning_effort = COALESCE(excluded.reasoning_effort, usage_ledger.reasoning_effort),
+                    input_tokens = excluded.input_tokens,
+                    output_tokens = excluded.output_tokens,
+                    reasoning_tokens = excluded.reasoning_tokens,
+                    cache_read_tokens = excluded.cache_read_tokens,
+                    cache_write_tokens = excluded.cache_write_tokens,
+                    total_tokens = excluded.total_tokens,
+                    sellersprite_calls = excluded.sellersprite_calls,
+                    sorftime_credits = excluded.sorftime_credits,
+                    sorftime_calls = excluded.sorftime_calls,
+                    datasources_json = excluded.datasources_json
+                """,
+                (
+                    turn_id,
+                    conversation_id,
+                    employee_id,
+                    skill_id,
+                    schedule_id,
+                    model_id,
+                    reasoning_effort,
+                    norm["input_tokens"],
+                    norm["output_tokens"],
+                    norm["reasoning_tokens"],
+                    norm["cache_read_tokens"],
+                    norm["cache_write_tokens"],
+                    norm["total_tokens"],
+                    norm["sellersprite_calls"],
+                    norm["sorftime_credits"],
+                    norm["sorftime_calls"],
+                    norm["datasources_json"],
+                    ts,
+                ),
+            )
+
+    def summarize_usage(
+        self,
+        *,
+        employee_id: str | None = None,
+        month_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if employee_id:
+            clauses.append("employee_id = ?")
+            params.append(employee_id)
+        effective_month = (month_prefix or "").strip() or _utc_now().strftime("%Y-%m")
+        if month_prefix is not None:
+            clauses.append("created_at LIKE ?")
+            params.append(f"{effective_month}%")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            agg = self._conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS turns,
+                    COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                    COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                    COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(sellersprite_calls), 0) AS sellersprite_calls,
+                    COALESCE(SUM(sorftime_credits), 0) AS sorftime_credits,
+                    COALESCE(SUM(sorftime_calls), 0) AS sorftime_calls
+                FROM usage_ledger
+                {where_sql}
+                """,
+                tuple(params),
+            ).fetchone()
+            skill_rows = self._conn.execute(
+                f"""
+                SELECT
+                    skill_id,
+                    COUNT(*) AS turns,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(sellersprite_calls), 0) AS sellersprite_calls,
+                    COALESCE(SUM(sorftime_credits), 0) AS sorftime_credits,
+                    COALESCE(SUM(sorftime_calls), 0) AS sorftime_calls
+                FROM usage_ledger
+                {where_sql}
+                GROUP BY skill_id
+                ORDER BY total_tokens DESC, sorftime_credits DESC, sellersprite_calls DESC, turns DESC, skill_id ASC
+                """,
+                tuple(params),
+            ).fetchall()
+        return {
+            "month": effective_month,
+            "turns": int(agg["turns"] or 0),
+            "tokens": {
+                "input_tokens": int(agg["input_tokens"] or 0),
+                "output_tokens": int(agg["output_tokens"] or 0),
+                "reasoning_tokens": int(agg["reasoning_tokens"] or 0),
+                "cache_read_tokens": int(agg["cache_read_tokens"] or 0),
+                "cache_write_tokens": int(agg["cache_write_tokens"] or 0),
+                "total_tokens": int(agg["total_tokens"] or 0),
+            },
+            "datasources": {
+                "sellersprite_calls": int(agg["sellersprite_calls"] or 0),
+                "sorftime_credits": int(agg["sorftime_credits"] or 0),
+                "sorftime_calls": int(agg["sorftime_calls"] or 0),
+            },
+            "by_skill": [
+                {
+                    "skill_id": str(r["skill_id"]),
+                    "turns": int(r["turns"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "sellersprite_calls": int(r["sellersprite_calls"] or 0),
+                    "sorftime_credits": int(r["sorftime_credits"] or 0),
+                    "sorftime_calls": int(r["sorftime_calls"] or 0),
+                }
+                for r in skill_rows
+            ],
+        }
+
 
 class PostgresV1Store:
     """PostgreSQL SQLAlchemy Core store for multi-replica /v1 gateway deployments.
@@ -874,6 +1193,8 @@ class PostgresV1Store:
         self.instance_id = instance_id
         self._closed = False
         self._local_lock = threading.Lock()
+        self._usage_schema_lock = threading.Lock()
+        self._usage_schema_checked = bool(auto_migrate)
 
         if engine is not None:
             self._engine = engine
@@ -905,6 +1226,7 @@ class PostgresV1Store:
         turns_tbl = self._table("turns")
         events_tbl = self._table("turn_events")
         artifacts_tbl = self._table("artifacts")
+        usage_tbl = self._table("usage_ledger")
         stmts: list[str] = []
         if self.schema:
             stmts.append(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
@@ -943,6 +1265,7 @@ class PostgresV1Store:
                     request_fingerprint TEXT,
                     model_id TEXT,
                     reasoning_effort TEXT,
+                    usage_json TEXT,
                     owner_instance_id TEXT,
                     lease_expires_at TEXT,
                     created_at TEXT NOT NULL
@@ -988,15 +1311,140 @@ class PostgresV1Store:
                 CREATE INDEX IF NOT EXISTS idx_artifacts_emp_created
                 ON {artifacts_tbl} (employee_id, created_at DESC)
                 """,
+                f"""
+                CREATE TABLE IF NOT EXISTS {usage_tbl} (
+                    turn_id TEXT PRIMARY KEY REFERENCES {turns_tbl} (id) ON DELETE CASCADE,
+                    conversation_id TEXT NOT NULL,
+                    employee_id TEXT NOT NULL,
+                    skill_id TEXT NOT NULL,
+                    schedule_id TEXT,
+                    model_id TEXT,
+                    reasoning_effort TEXT,
+                    input_tokens BIGINT NOT NULL DEFAULT 0,
+                    output_tokens BIGINT NOT NULL DEFAULT 0,
+                    reasoning_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+                    cache_write_tokens BIGINT NOT NULL DEFAULT 0,
+                    total_tokens BIGINT NOT NULL DEFAULT 0,
+                    sellersprite_calls BIGINT NOT NULL DEFAULT 0,
+                    sorftime_credits BIGINT NOT NULL DEFAULT 0,
+                    sorftime_calls BIGINT NOT NULL DEFAULT 0,
+                    datasources_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                )
+                """,
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_emp_created
+                ON {usage_tbl} (employee_id, created_at DESC)
+                """,
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_created
+                ON {usage_tbl} (created_at DESC)
+                """,
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_usage_ledger_skill_created
+                ON {usage_tbl} (skill_id, created_at DESC)
+                """,
             ]
         )
         return [stmt.strip() for stmt in stmts]
 
     def ensure_schema(self) -> None:
         """Execute idempotent schema/table creation (invoked only when ``auto_migrate=True``)."""
+        turns_tbl = self._table("turns")
         with self._tx() as conn:
             for stmt in self.build_ddl_statements():
                 conn.execute(text(stmt))
+            if self._is_postgres:
+                conn.execute(text(f"ALTER TABLE {turns_tbl} ADD COLUMN IF NOT EXISTS usage_json TEXT"))
+            else:
+                cols = {
+                    str(r["name"])
+                    for r in conn.execute(text("PRAGMA table_info(turns)")).mappings().all()
+                }
+                if "usage_json" not in cols:
+                    conn.execute(text("ALTER TABLE turns ADD COLUMN usage_json TEXT"))
+        self._usage_schema_checked = True
+
+    def ensure_usage_schema(self) -> bool:
+        """Idempotently ensure ``turns.usage_json`` and ``usage_ledger`` exist when ``turns`` is already initialized."""
+        if not hasattr(self._engine, "begin"):
+            return False
+        turns_tbl = self._table("turns")
+        usage_tbl = self._table("usage_ledger")
+        try:
+            with self._tx() as conn:
+                conn.execute(text(f"SELECT 1 FROM {turns_tbl} LIMIT 0"))
+                if self._is_postgres:
+                    conn.execute(
+                        text(f"ALTER TABLE {turns_tbl} ADD COLUMN IF NOT EXISTS usage_json TEXT")
+                    )
+                else:
+                    cols = {
+                        str(r["name"])
+                        for r in conn.execute(text("PRAGMA table_info(turns)")).mappings().all()
+                    }
+                    if "usage_json" not in cols:
+                        conn.execute(text("ALTER TABLE turns ADD COLUMN usage_json TEXT"))
+                col_type = "BIGINT" if self._is_postgres else "INTEGER"
+                conn.execute(
+                    text(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {usage_tbl} (
+                            turn_id TEXT PRIMARY KEY REFERENCES {turns_tbl} (id) ON DELETE CASCADE,
+                            conversation_id TEXT NOT NULL,
+                            employee_id TEXT NOT NULL,
+                            skill_id TEXT NOT NULL,
+                            schedule_id TEXT,
+                            model_id TEXT,
+                            reasoning_effort TEXT,
+                            input_tokens {col_type} NOT NULL DEFAULT 0,
+                            output_tokens {col_type} NOT NULL DEFAULT 0,
+                            reasoning_tokens {col_type} NOT NULL DEFAULT 0,
+                            cache_read_tokens {col_type} NOT NULL DEFAULT 0,
+                            cache_write_tokens {col_type} NOT NULL DEFAULT 0,
+                            total_tokens {col_type} NOT NULL DEFAULT 0,
+                            sellersprite_calls {col_type} NOT NULL DEFAULT 0,
+                            sorftime_credits {col_type} NOT NULL DEFAULT 0,
+                            sorftime_calls {col_type} NOT NULL DEFAULT 0,
+                            datasources_json TEXT NOT NULL DEFAULT '[]',
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                )
+                conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS idx_usage_ledger_emp_created ON {usage_tbl} (employee_id, created_at DESC)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS idx_usage_ledger_created ON {usage_tbl} (created_at DESC)"
+                    )
+                )
+                conn.execute(
+                    text(
+                        f"CREATE INDEX IF NOT EXISTS idx_usage_ledger_skill_created ON {usage_tbl} (skill_id, created_at DESC)"
+                    )
+                )
+            return True
+        except Exception:
+            logger.warning(
+                "Incremental usage schema ensure on %s skipped or lacked DDL privilege",
+                usage_tbl,
+                exc_info=True,
+            )
+            return False
+
+    def _ensure_usage_schema_once(self) -> None:
+        if self._usage_schema_checked:
+            return
+        with self._usage_schema_lock:
+            if self._usage_schema_checked:
+                return
+            self.ensure_usage_schema()
+            self._usage_schema_checked = True
 
     @contextmanager
     def _tx(self) -> Iterator[Connection]:
@@ -1325,7 +1773,10 @@ class PostgresV1Store:
         answer: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         error: dict[str, Any] | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
+        if usage is not None:
+            self._ensure_usage_schema_once()
         now = _utc_now_iso()
         is_terminal = status in TERMINAL_STATUSES
         turns_tbl = self._table("turns")
@@ -1350,6 +1801,23 @@ class PostgresV1Store:
             next_error_json = (
                 None if error is None else json.dumps(error, ensure_ascii=False)
             )
+            has_usage_col = "usage_json" in row.keys()
+            prev_usage_json = row["usage_json"] if has_usage_col else None
+            next_usage_json = (
+                prev_usage_json
+                if usage is None
+                else json.dumps(usage, ensure_ascii=False)
+            )
+            usage_set_sql = "usage_json = :usage_json,\n                            " if has_usage_col else ""
+            params: dict[str, Any] = {
+                "status": status,
+                "answer": next_answer,
+                "artifacts_json": next_artifacts_json,
+                "error_json": next_error_json,
+                "turn_id": turn_id,
+            }
+            if has_usage_col:
+                params["usage_json"] = next_usage_json
             if is_terminal:
                 conn.execute(
                     text(
@@ -1359,19 +1827,13 @@ class PostgresV1Store:
                             answer = :answer,
                             artifacts_json = :artifacts_json,
                             error_json = :error_json,
-                            pending_input_json = NULL,
+                            {usage_set_sql}pending_input_json = NULL,
                             owner_instance_id = NULL,
                             lease_expires_at = NULL
                         WHERE id = :turn_id
                         """
                     ),
-                    {
-                        "status": status,
-                        "answer": next_answer,
-                        "artifacts_json": next_artifacts_json,
-                        "error_json": next_error_json,
-                        "turn_id": turn_id,
-                    },
+                    params,
                 )
             else:
                 conn.execute(
@@ -1382,17 +1844,11 @@ class PostgresV1Store:
                             answer = :answer,
                             artifacts_json = :artifacts_json,
                             error_json = :error_json,
-                            pending_input_json = NULL
+                            {usage_set_sql}pending_input_json = NULL
                         WHERE id = :turn_id
                         """
                     ),
-                    {
-                        "status": status,
-                        "answer": next_answer,
-                        "artifacts_json": next_artifacts_json,
-                        "error_json": next_error_json,
-                        "turn_id": turn_id,
-                    },
+                    params,
                 )
             conn.execute(
                 text(
@@ -1659,6 +2115,184 @@ class PostgresV1Store:
                     )
                     reaped.append(turn_dict)
         return reaped
+
+    def record_turn_usage(
+        self,
+        *,
+        turn_id: str,
+        conversation_id: str,
+        employee_id: str,
+        skill_id: str,
+        schedule_id: str | None = None,
+        model_id: str | None = None,
+        reasoning_effort: str | None = None,
+        tokens: Mapping[str, Any] | None = None,
+        datasources: Sequence[Mapping[str, Any]] | None = None,
+        created_at: str | None = None,
+    ) -> None:
+        self._ensure_usage_schema_once()
+        norm = _normalize_usage_ledger_fields(tokens, datasources)
+        ts = _normalize_iso_utc(created_at) if created_at else _utc_now_iso()
+        usage_tbl = self._table("usage_ledger")
+        with self._tx() as conn:
+            conn.execute(
+                text(
+                    f"""
+                    INSERT INTO {usage_tbl} (
+                        turn_id, conversation_id, employee_id, skill_id, schedule_id,
+                        model_id, reasoning_effort,
+                        input_tokens, output_tokens, reasoning_tokens,
+                        cache_read_tokens, cache_write_tokens, total_tokens,
+                        sellersprite_calls, sorftime_credits, sorftime_calls,
+                        datasources_json, created_at
+                    )
+                    VALUES (
+                        :turn_id, :conversation_id, :employee_id, :skill_id, :schedule_id,
+                        :model_id, :reasoning_effort,
+                        :input_tokens, :output_tokens, :reasoning_tokens,
+                        :cache_read_tokens, :cache_write_tokens, :total_tokens,
+                        :sellersprite_calls, :sorftime_credits, :sorftime_calls,
+                        :datasources_json, :created_at
+                    )
+                    ON CONFLICT (turn_id) DO UPDATE SET
+                        schedule_id = COALESCE(excluded.schedule_id, usage_ledger.schedule_id),
+                        model_id = COALESCE(excluded.model_id, usage_ledger.model_id),
+                        reasoning_effort = COALESCE(excluded.reasoning_effort, usage_ledger.reasoning_effort),
+                        input_tokens = excluded.input_tokens,
+                        output_tokens = excluded.output_tokens,
+                        reasoning_tokens = excluded.reasoning_tokens,
+                        cache_read_tokens = excluded.cache_read_tokens,
+                        cache_write_tokens = excluded.cache_write_tokens,
+                        total_tokens = excluded.total_tokens,
+                        sellersprite_calls = excluded.sellersprite_calls,
+                        sorftime_credits = excluded.sorftime_credits,
+                        sorftime_calls = excluded.sorftime_calls,
+                        datasources_json = excluded.datasources_json
+                    """
+                ),
+                {
+                    "turn_id": turn_id,
+                    "conversation_id": conversation_id,
+                    "employee_id": employee_id,
+                    "skill_id": skill_id,
+                    "schedule_id": schedule_id,
+                    "model_id": model_id,
+                    "reasoning_effort": reasoning_effort,
+                    "input_tokens": norm["input_tokens"],
+                    "output_tokens": norm["output_tokens"],
+                    "reasoning_tokens": norm["reasoning_tokens"],
+                    "cache_read_tokens": norm["cache_read_tokens"],
+                    "cache_write_tokens": norm["cache_write_tokens"],
+                    "total_tokens": norm["total_tokens"],
+                    "sellersprite_calls": norm["sellersprite_calls"],
+                    "sorftime_credits": norm["sorftime_credits"],
+                    "sorftime_calls": norm["sorftime_calls"],
+                    "datasources_json": norm["datasources_json"],
+                    "created_at": ts,
+                },
+            )
+
+    def summarize_usage(
+        self,
+        *,
+        employee_id: str | None = None,
+        month_prefix: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_usage_schema_once()
+        usage_tbl = self._table("usage_ledger")
+        clauses: list[str] = []
+        params: dict[str, Any] = {}
+        if employee_id:
+            clauses.append("employee_id = :employee_id")
+            params["employee_id"] = employee_id
+        effective_month = (month_prefix or "").strip() or _utc_now().strftime("%Y-%m")
+        if month_prefix is not None:
+            clauses.append("created_at LIKE :month_pattern")
+            params["month_pattern"] = f"{effective_month}%"
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        try:
+            with self._read_conn() as conn:
+                agg = (
+                    conn.execute(
+                        text(
+                            f"""
+                            SELECT
+                                COUNT(*) AS turns,
+                                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                                COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                                COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                                COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                                COALESCE(SUM(sellersprite_calls), 0) AS sellersprite_calls,
+                                COALESCE(SUM(sorftime_credits), 0) AS sorftime_credits,
+                                COALESCE(SUM(sorftime_calls), 0) AS sorftime_calls
+                            FROM {usage_tbl}
+                            {where_sql}
+                            """
+                        ),
+                        params,
+                    )
+                    .mappings()
+                    .one()
+                )
+                skill_rows = (
+                    conn.execute(
+                        text(
+                            f"""
+                            SELECT
+                                skill_id,
+                                COUNT(*) AS turns,
+                                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                                COALESCE(SUM(sellersprite_calls), 0) AS sellersprite_calls,
+                                COALESCE(SUM(sorftime_credits), 0) AS sorftime_credits,
+                                COALESCE(SUM(sorftime_calls), 0) AS sorftime_calls
+                            FROM {usage_tbl}
+                            {where_sql}
+                            GROUP BY skill_id
+                            ORDER BY total_tokens DESC, sorftime_credits DESC, sellersprite_calls DESC, turns DESC, skill_id ASC
+                            """
+                        ),
+                        params,
+                    )
+                    .mappings()
+                    .all()
+                )
+        except Exception:
+            logger.warning(
+                "summarize_usage on %s failed; returning zeroed usage summary",
+                usage_tbl,
+                exc_info=True,
+            )
+            return _empty_usage_summary(effective_month)
+        return {
+            "month": effective_month,
+            "turns": int(agg["turns"] or 0),
+            "tokens": {
+                "input_tokens": int(agg["input_tokens"] or 0),
+                "output_tokens": int(agg["output_tokens"] or 0),
+                "reasoning_tokens": int(agg["reasoning_tokens"] or 0),
+                "cache_read_tokens": int(agg["cache_read_tokens"] or 0),
+                "cache_write_tokens": int(agg["cache_write_tokens"] or 0),
+                "total_tokens": int(agg["total_tokens"] or 0),
+            },
+            "datasources": {
+                "sellersprite_calls": int(agg["sellersprite_calls"] or 0),
+                "sorftime_credits": int(agg["sorftime_credits"] or 0),
+                "sorftime_calls": int(agg["sorftime_calls"] or 0),
+            },
+            "by_skill": [
+                {
+                    "skill_id": str(r["skill_id"]),
+                    "turns": int(r["turns"] or 0),
+                    "total_tokens": int(r["total_tokens"] or 0),
+                    "sellersprite_calls": int(r["sellersprite_calls"] or 0),
+                    "sorftime_credits": int(r["sorftime_credits"] or 0),
+                    "sorftime_calls": int(r["sorftime_calls"] or 0),
+                }
+                for r in skill_rows
+            ],
+        }
 
 
 def create_v1_store(

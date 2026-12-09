@@ -1,10 +1,9 @@
 """Server-side third-party business data-source registry, live probes, and cache.
 
-Supports SellerSprite (zero-quota MCP tools/list validation + monthly call
-accounting) and Sorftime (live HTTP validation with exact RequestLeft balance).
-Probe telemetry is kept in memory (optionally shared across replicas via Redis)
-with zero dedicated database tables; per-employee default datasource preference
-is owned by the desktop client.
+Supports SellerSprite (zero-quota MCP tools/list validation + monthly 1-call=1-unit
+accounting) and Sorftime (zero-credit CoinQuery live balance validation + official
+2026-11-23 credit accounting). Probe telemetry is kept in memory (optionally shared
+across replicas via Redis) and reconciled against durable ``usage_ledger`` totals.
 """
 
 from __future__ import annotations
@@ -88,6 +87,43 @@ def _decode_sorftime_response(raw_text: str) -> dict[str, Any]:
     return json.loads(text)
 
 
+def _extract_sorftime_remaining_credits(parsed: Mapping[str, Any]) -> int | None:
+    """Extract remaining Sorftime credits from CoinQuery or business API responses."""
+    for key in (
+        "CoinLeft",
+        "coinLeft",
+        "coinleft",
+        "RequestLeft",
+        "requestLeft",
+        "requestleft",
+        "RemainingCoins",
+        "CreditsLeft",
+    ):
+        val = parsed.get(key)
+        if not isinstance(val, bool) and isinstance(val, (int, float)):
+            return int(val)
+    data = parsed.get("Data", parsed.get("data"))
+    if not isinstance(data, bool) and isinstance(data, (int, float)):
+        return int(data)
+    if isinstance(data, Mapping):
+        for key in (
+            "CoinLeft",
+            "coinLeft",
+            "coinleft",
+            "Coins",
+            "coins",
+            "Balance",
+            "balance",
+            "RequestLeft",
+            "requestLeft",
+            "Remaining",
+        ):
+            val = data.get(key)
+            if not isinstance(val, bool) and isinstance(val, (int, float)):
+                return int(val)
+    return None
+
+
 @dataclass(frozen=True)
 class DataSourceDescriptor:
     id: str
@@ -106,23 +142,23 @@ BUILTIN_DATASOURCES: tuple[DataSourceDescriptor, ...] = (
         id="sellersprite",
         name="卖家精灵 (SellerSprite)",
         vendor="SellerSprite Open MCP",
-        description="覆盖 ASIN 档案、Coupon 优惠趋势、父子体销量趋势、流量词统计、竞品自动发现与商标检索（45 个接口）。",
+        description="覆盖 ASIN 档案、Coupon 优惠趋势、父子体销量趋势、流量词统计、竞品自动发现与商标检索（1 次调用 = 1 次消耗）。",
         secret_env="SELLERSPRITE_KEY",
         capabilities=("asin_detail", "sales_trend", "coupon_trend", "traffic_keywords", "competitor_discovery"),
         balance_supported=False,
-        balance_unit="次调用",
-        default_probe_note="官方 MCP 暂未开放直接余额查询，连接检测零消耗额度，并自动累计本平台月度调用量。",
+        balance_unit="次",
+        default_probe_note="官方 MCP 暂未开放直接余额查询，连接检测零消耗额度，并自动累计本平台月度消耗次数（1 次调用 = 1 次消耗）。",
     ),
     DataSourceDescriptor(
         id="sorftime",
         name="Sorftime",
-        vendor="Sorftime CLI API",
-        description="覆盖批量 ASIN 档案（单次最多 10 个 ASIN）、月估销量、BSR 与流量词统计，实时回报剩余请求额度。",
+        vendor="Sorftime Open API / MCP",
+        description="覆盖批量 ASIN 档案、月估销量、BSR、类目大盘与流量词统计，按官方积分计价规则核算并实时查询剩余积分。",
         secret_env="SORFTIME_ACCOUNT_SK",
         capabilities=("asin_detail", "sales_trend", "traffic_keywords", "realtime_balance"),
         balance_supported=True,
-        balance_unit="次请求",
-        default_probe_note="支持实时查询账号剩余请求次数（RequestLeft）；检测余额消耗 1 次请求。",
+        balance_unit="积分",
+        default_probe_note="支持通过 CoinQuery 实时查询账号剩余积分（零积分消耗检测），并按官方积分规则累计月度消耗积分。",
     ),
 )
 
@@ -199,10 +235,22 @@ class DataSourceService:
         config_provider: Callable[[], Mapping[str, Any]] | None = None,
         http_post: Callable[..., tuple[int, str]] | None = None,
         redis_url: str | None = None,
+        durable_usage_provider: Callable[[str], Mapping[str, int]] | None = None,
     ) -> None:
         self._cache = _StateCache(redis_url=redis_url)
         self._config_provider = config_provider or (lambda: {})
         self._http_post = http_post or _default_http_post
+        self._durable_usage_provider = durable_usage_provider
+
+    def _durable_month_usage(self, month_key: str) -> Mapping[str, int]:
+        if self._durable_usage_provider is None:
+            return {}
+        try:
+            res = self._durable_usage_provider(month_key)
+            return res if isinstance(res, Mapping) else {}
+        except Exception:
+            logger.debug("Durable datasource usage lookup failed", exc_info=True)
+            return {}
 
     def close(self) -> None:
         self._cache.close()
@@ -254,6 +302,7 @@ class DataSourceService:
         balance_remaining: int | None,
         usage_month: str,
         used_count: int,
+        calls_count: int = 0,
         checked_at: str,
     ) -> None:
         self._cache.set(
@@ -266,6 +315,7 @@ class DataSourceService:
                 "balance_remaining": balance_remaining,
                 "usage_month": usage_month,
                 "used_count": max(0, int(used_count)),
+                "calls_count": max(0, int(calls_count)),
                 "checked_at": checked_at,
             },
         )
@@ -276,7 +326,15 @@ class DataSourceService:
         src_cfg = self._source_config(desc.id)
         saved = self._cache.get(desc.id) or {}
         month_key = _utc_month_key()
-        used_month = int(saved.get("used_count") or 0) if saved.get("usage_month") == month_key else 0
+        cached_used = int(saved.get("used_count") or 0) if saved.get("usage_month") == month_key else 0
+        cached_calls = int(saved.get("calls_count") or 0) if saved.get("usage_month") == month_key else 0
+        durable = self._durable_month_usage(month_key)
+        if desc.id == "sorftime":
+            used_month = max(cached_used, int(durable.get("sorftime_credits") or 0))
+            calls_month = max(cached_calls, int(durable.get("sorftime_calls") or 0))
+        else:
+            used_month = max(cached_used, int(durable.get("sellersprite_calls") or 0))
+            calls_month = used_month
 
         monthly_quota_raw = src_cfg.get("monthly_quota")
         monthly_quota = (
@@ -308,7 +366,16 @@ class DataSourceService:
                 remaining = int(saved_remaining) if saved_remaining is not None else None
                 estimated = False
                 if remaining is not None:
-                    balance_note = f"实时剩余 {remaining:,} {desc.balance_unit}（本月本平台已记录调用 {used_month} 次）"
+                    if used_month > 0 or calls_month > 0:
+                        balance_note = (
+                            f"实时剩余 {remaining:,} {desc.balance_unit}"
+                            f"（本月本平台已消耗 {used_month:,} {desc.balance_unit} · {calls_month:,} 次调用）"
+                        )
+                    else:
+                        balance_note = (
+                            f"实时剩余 {remaining:,} {desc.balance_unit}"
+                            f"（CoinQuery 零积分检测，本月本平台已消耗 0 {desc.balance_unit}）"
+                        )
                 else:
                     balance_note = desc.default_probe_note
             else:
@@ -318,13 +385,13 @@ class DataSourceService:
                     prefix = f"{plan_name} · " if plan_name else ""
                     balance_note = (
                         f"{prefix}估算剩余 {remaining:,} / {monthly_quota:,} {desc.balance_unit}"
-                        f"（本月本平台已调 {used_month} 次；官方 MCP 暂不直接返回余额）"
+                        f"（本月本平台已消耗 {used_month:,} {desc.balance_unit}；官方 MCP 暂不直接返回余额）"
                     )
                 else:
                     remaining = None
                     estimated = True
                     balance_note = (
-                        f"本月本平台已调 {used_month} 次 · 官方 MCP 暂不提供余额查询接口"
+                        f"本月本平台已消耗 {used_month:,} {desc.balance_unit} · 官方 MCP 暂不提供余额查询接口"
                         if used_month > 0
                         else desc.default_probe_note
                     )
@@ -365,6 +432,7 @@ class DataSourceService:
         self,
         source_id: str,
         *,
+        consumed: int | None = None,
         api_calls: int = 0,
         quota_remaining: int | None = None,
         status: str | None = None,
@@ -376,8 +444,13 @@ class DataSourceService:
         now = _utc_now_iso()
         month_key = _utc_month_key()
         prev = self._cache.get(cleaned) or {}
-        prev_used = int(prev.get("used_count") or 0) if prev.get("usage_month") == month_key else 0
-        next_used = prev_used + max(0, int(api_calls))
+        same_month = prev.get("usage_month") == month_key
+        prev_used = int(prev.get("used_count") or 0) if same_month else 0
+        prev_calls = int(prev.get("calls_count") or 0) if same_month else 0
+        delta_calls = max(0, int(api_calls))
+        delta_used = max(0, int(consumed)) if consumed is not None else delta_calls
+        next_used = prev_used + delta_used
+        next_calls = prev_calls + delta_calls
         next_status = status or str(prev.get("status") or "connected")
         next_valid = next_status == "connected"
         next_remaining = quota_remaining if quota_remaining is not None else prev.get("balance_remaining")
@@ -392,6 +465,7 @@ class DataSourceService:
             balance_remaining=next_remaining,
             usage_month=month_key,
             used_count=next_used,
+            calls_count=next_calls,
             checked_at=now,
         )
 
@@ -411,7 +485,9 @@ class DataSourceService:
         now = _utc_now_iso()
         month_key = _utc_month_key()
         prev = self._cache.get(cleaned) or {}
-        used_month = int(prev.get("used_count") or 0) if prev.get("usage_month") == month_key else 0
+        same_month = prev.get("usage_month") == month_key
+        used_month = int(prev.get("used_count") or 0) if same_month else 0
+        calls_month = int(prev.get("calls_count") or 0) if same_month else 0
 
         if not secret:
             self._save_state(
@@ -422,17 +498,25 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return self._project_source(desc, default_id=self.resolve_default_datasource_id(employee_id))
 
         if cleaned == "sellersprite":
-            self._probe_sellersprite(secret, month_key=month_key, used_month=used_month, now=now)
+            self._probe_sellersprite(
+                secret,
+                month_key=month_key,
+                used_month=used_month,
+                calls_month=calls_month,
+                now=now,
+            )
         elif cleaned == "sorftime":
             self._probe_sorftime(
                 secret,
                 month_key=month_key,
                 used_month=used_month,
+                calls_month=calls_month,
                 now=now,
                 live_balance=live_balance,
                 prev_remaining=prev.get("balance_remaining"),
@@ -440,7 +524,15 @@ class DataSourceService:
 
         return self._project_source(desc, default_id=self.resolve_default_datasource_id(employee_id))
 
-    def _probe_sellersprite(self, secret: str, *, month_key: str, used_month: int, now: str) -> None:
+    def _probe_sellersprite(
+        self,
+        secret: str,
+        *,
+        month_key: str,
+        used_month: int,
+        calls_month: int = 0,
+        now: str,
+    ) -> None:
         try:
             http_code, text = self._http_post(
                 SELLERSPRITE_MCP_URL,
@@ -463,6 +555,7 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
@@ -476,6 +569,7 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
@@ -488,6 +582,7 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
@@ -509,6 +604,7 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
         except Exception:
@@ -520,6 +616,7 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
 
@@ -529,6 +626,7 @@ class DataSourceService:
         *,
         month_key: str,
         used_month: int,
+        calls_month: int = 0,
         now: str,
         live_balance: bool,
         prev_remaining: Any,
@@ -538,24 +636,26 @@ class DataSourceService:
                 source_id="sorftime",
                 status="connected",
                 valid=True,
-                status_message=f"已配置（最近实测剩余 {int(prev_remaining):,} 次请求）",
+                status_message=f"已配置（最近实测剩余 {int(prev_remaining):,} 积分）",
                 balance_remaining=int(prev_remaining),
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
 
-        url = f"{SORFTIME_API_BASE}ProductRequest?{urllib.parse.urlencode({'domain': '1'})}"
+        req_headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"BasicAuth {secret}",
+            "Browser": "Cli",
+        }
+        coin_url = f"{SORFTIME_API_BASE}CoinQuery?{urllib.parse.urlencode({'domain': '1'})}"
         try:
             http_code, raw_text = self._http_post(
-                url,
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"BasicAuth {secret}",
-                    "Browser": "Cli",
-                },
-                body={"asin": "B08GHW4TBS", "trend": 0},
+                coin_url,
+                headers=req_headers,
+                body={},
                 timeout_sec=20.0,
             )
         except Exception:
@@ -567,10 +667,12 @@ class DataSourceService:
                 balance_remaining=prev_remaining,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
 
+        used_fallback = False
         if http_code in (401, 403):
             self._save_state(
                 source_id="sorftime",
@@ -580,9 +682,63 @@ class DataSourceService:
                 balance_remaining=None,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
+
+        parsed: dict[str, Any] | None = None
+        if http_code < 400:
+            try:
+                parsed = _decode_sorftime_response(raw_text)
+            except Exception:
+                parsed = None
+
+        # Only fall back to ProductRequest (5 credits) if CoinQuery is unsupported (e.g. legacy mock 404).
+        if http_code == 404 or (
+            parsed is not None
+            and parsed.get("Code", parsed.get("code")) not in (0, 4, 694, 401, 403)
+            and "额度" not in str(parsed.get("Message", parsed.get("message")) or "")
+            and "积分" not in str(parsed.get("Message", parsed.get("message")) or "")
+            and "quota" not in str(parsed.get("Message", parsed.get("message")) or "").lower()
+            and ("coinquery" in str(parsed.get("Message", parsed.get("message")) or "").lower() or "not found" in str(parsed.get("Message", parsed.get("message")) or "").lower())
+        ):
+            used_fallback = True
+            fallback_url = f"{SORFTIME_API_BASE}ProductRequest?{urllib.parse.urlencode({'domain': '1'})}"
+            try:
+                http_code, raw_text = self._http_post(
+                    fallback_url,
+                    headers=req_headers,
+                    body={"asin": "B08GHW4TBS", "trend": 0},
+                    timeout_sec=20.0,
+                )
+            except Exception:
+                self._save_state(
+                    source_id="sorftime",
+                    status="error",
+                    valid=False,
+                    status_message="无法连接到 Sorftime 服务，请检查网络出口或稍后重试。",
+                    balance_remaining=prev_remaining,
+                    usage_month=month_key,
+                    used_count=used_month,
+                    calls_count=calls_month,
+                    checked_at=now,
+                )
+                return
+            if http_code in (401, 403):
+                self._save_state(
+                    source_id="sorftime",
+                    status="invalid_key",
+                    valid=False,
+                    status_message="Sorftime 账号密钥无效或已过期，请更新服务端密钥。",
+                    balance_remaining=None,
+                    usage_month=month_key,
+                    used_count=used_month,
+                    calls_count=calls_month,
+                    checked_at=now,
+                )
+                return
+
         if http_code >= 400:
             self._save_state(
                 source_id="sorftime",
@@ -592,31 +748,38 @@ class DataSourceService:
                 balance_remaining=prev_remaining,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
             return
 
-        try:
-            parsed = _decode_sorftime_response(raw_text)
-        except Exception:
-            self._save_state(
-                source_id="sorftime",
-                status="error",
-                valid=False,
-                status_message="Sorftime 响应解析失败。",
-                balance_remaining=prev_remaining,
-                usage_month=month_key,
-                used_count=used_month,
-                checked_at=now,
-            )
-            return
+        if parsed is None or used_fallback:
+            try:
+                parsed = _decode_sorftime_response(raw_text)
+            except Exception:
+                self._save_state(
+                    source_id="sorftime",
+                    status="error",
+                    valid=False,
+                    status_message="Sorftime 响应解析失败。",
+                    balance_remaining=prev_remaining,
+                    usage_month=month_key,
+                    used_count=used_month,
+                    calls_count=calls_month,
+                    checked_at=now,
+                )
+                return
 
         code = parsed.get("Code", parsed.get("code"))
         msg = str(parsed.get("Message", parsed.get("message")) or "")
-        req_left_raw = parsed.get("RequestLeft", parsed.get("requestleft"))
-        req_left = int(req_left_raw) if isinstance(req_left_raw, (int, float)) else None
-        consumed_raw = parsed.get("RequestConsumed", parsed.get("requestconsumed"))
-        consumed = int(consumed_raw) if isinstance(consumed_raw, (int, float)) else 1
+        credits_left = _extract_sorftime_remaining_credits(parsed)
+        if not used_fallback:
+            probe_consumed = 0
+            probe_calls = 0
+        else:
+            consumed_raw = parsed.get("CoinConsumed", parsed.get("RequestConsumed", parsed.get("requestconsumed")))
+            probe_consumed = int(consumed_raw) if isinstance(consumed_raw, (int, float)) else 5
+            probe_calls = 1
 
         if code == 0:
             self._save_state(
@@ -624,24 +787,35 @@ class DataSourceService:
                 status="connected",
                 valid=True,
                 status_message=(
-                    f"连接有效，当前实时剩余 {req_left:,} 次请求。"
-                    if req_left is not None
-                    else "连接有效。"
+                    f"连接有效，当前实时剩余 {credits_left:,} 积分（零积分检测）。"
+                    if credits_left is not None and not used_fallback
+                    else (
+                        f"连接有效，当前实时剩余 {credits_left:,} 积分。"
+                        if credits_left is not None
+                        else "连接有效。"
+                    )
                 ),
-                balance_remaining=req_left,
+                balance_remaining=credits_left,
                 usage_month=month_key,
-                used_count=used_month + max(0, consumed),
+                used_count=used_month + max(0, probe_consumed),
+                calls_count=calls_month + probe_calls,
                 checked_at=now,
             )
-        elif code in (4, 694) or "额度" in msg or "quota" in msg.lower():
+        elif (
+            code in (4, 694)
+            or "额度" in msg
+            or ("积分" in msg and ("不足" in msg or "耗尽" in msg))
+            or "quota" in msg.lower()
+        ):
             self._save_state(
                 source_id="sorftime",
                 status="no_quota",
                 valid=False,
-                status_message="Sorftime 账号请求额度已耗尽，请充值或切换卖家精灵。",
-                balance_remaining=0 if req_left is None else req_left,
+                status_message="Sorftime 账号积分额度已耗尽，请充值或切换卖家精灵。",
+                balance_remaining=0 if credits_left is None else credits_left,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
         else:
@@ -650,8 +824,9 @@ class DataSourceService:
                 status="invalid_key" if code in (401, 403) else "error",
                 valid=False,
                 status_message=f"Sorftime 校验未通过（code={code}）：{msg[:80]}",
-                balance_remaining=req_left,
+                balance_remaining=credits_left,
                 usage_month=month_key,
                 used_count=used_month,
+                calls_count=calls_month,
                 checked_at=now,
             )
