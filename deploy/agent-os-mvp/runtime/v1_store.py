@@ -335,6 +335,37 @@ class V1StoreProtocol(Protocol):
         month_prefix: str | None = None,
     ) -> dict[str, Any]: ...
 
+    def get_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> dict[str, Any] | None: ...
+
+    def upsert_notification_channel(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        enabled: bool = True,
+        name: str = "",
+        webhook_url_enc: str,
+        webhook_secret_enc: str,
+        webhook_masked: str,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]: ...
+
+    def update_notification_test_result(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        tested_at: str,
+        status: str,
+        message: str,
+    ) -> dict[str, Any] | None: ...
+
+    def delete_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> bool: ...
+
     def append_event(
         self, turn_id: str, event_type: str, data: dict[str, Any]
     ) -> int: ...
@@ -555,6 +586,24 @@ class SqliteV1Store:
                 """
                 CREATE INDEX IF NOT EXISTS idx_usage_ledger_skill_created
                 ON usage_ledger (skill_id, created_at DESC)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notification_channels (
+                    employee_id TEXT NOT NULL,
+                    channel_type TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL DEFAULT '',
+                    webhook_url_enc TEXT NOT NULL,
+                    webhook_secret_enc TEXT NOT NULL,
+                    webhook_masked TEXT NOT NULL,
+                    last_tested_at TEXT,
+                    last_test_status TEXT,
+                    last_test_message TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (employee_id, channel_type)
+                )
                 """
             )
 
@@ -1158,6 +1207,110 @@ class SqliteV1Store:
             ],
         }
 
+    def get_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT employee_id, channel_type, enabled, name, webhook_url_enc,
+                       webhook_secret_enc, webhook_masked, last_tested_at,
+                       last_test_status, last_test_message, updated_at
+                FROM notification_channels
+                WHERE employee_id = ? AND channel_type = ?
+                """,
+                (employee_id, channel_type),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "employee_id": str(row["employee_id"]),
+            "channel_type": str(row["channel_type"]),
+            "enabled": bool(row["enabled"]),
+            "name": str(row["name"] or ""),
+            "webhook_url_enc": str(row["webhook_url_enc"]),
+            "webhook_secret_enc": str(row["webhook_secret_enc"]),
+            "webhook_masked": str(row["webhook_masked"]),
+            "last_tested_at": row["last_tested_at"],
+            "last_test_status": row["last_test_status"],
+            "last_test_message": row["last_test_message"],
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def upsert_notification_channel(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        enabled: bool = True,
+        name: str = "",
+        webhook_url_enc: str,
+        webhook_secret_enc: str,
+        webhook_masked: str,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        now = _normalize_iso_utc(updated_at) if updated_at else _utc_now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO notification_channels (
+                    employee_id, channel_type, enabled, name, webhook_url_enc,
+                    webhook_secret_enc, webhook_masked, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(employee_id, channel_type) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    name = excluded.name,
+                    webhook_url_enc = excluded.webhook_url_enc,
+                    webhook_secret_enc = excluded.webhook_secret_enc,
+                    webhook_masked = excluded.webhook_masked,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    employee_id,
+                    channel_type,
+                    1 if enabled else 0,
+                    name,
+                    webhook_url_enc,
+                    webhook_secret_enc,
+                    webhook_masked,
+                    now,
+                ),
+            )
+        row = self.get_notification_channel(employee_id, channel_type)
+        assert row is not None
+        return row
+
+    def update_notification_test_result(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        tested_at: str,
+        status: str,
+        message: str,
+    ) -> dict[str, Any] | None:
+        norm_ts = _normalize_iso_utc(tested_at)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE notification_channels
+                SET last_tested_at = ?, last_test_status = ?, last_test_message = ?
+                WHERE employee_id = ? AND channel_type = ?
+                """,
+                (norm_ts, status, message, employee_id, channel_type),
+            )
+        return self.get_notification_channel(employee_id, channel_type)
+
+    def delete_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM notification_channels WHERE employee_id = ? AND channel_type = ?",
+                (employee_id, channel_type),
+            )
+            return int(cur.rowcount or 0) > 0
+
 
 class PostgresV1Store:
     """PostgreSQL SQLAlchemy Core store for multi-replica /v1 gateway deployments.
@@ -1195,6 +1348,8 @@ class PostgresV1Store:
         self._local_lock = threading.Lock()
         self._usage_schema_lock = threading.Lock()
         self._usage_schema_checked = bool(auto_migrate)
+        self._notify_schema_lock = threading.Lock()
+        self._notify_schema_checked = bool(auto_migrate)
 
         if engine is not None:
             self._engine = engine
@@ -1227,6 +1382,7 @@ class PostgresV1Store:
         events_tbl = self._table("turn_events")
         artifacts_tbl = self._table("artifacts")
         usage_tbl = self._table("usage_ledger")
+        notify_tbl = self._table("notification_channels")
         stmts: list[str] = []
         if self.schema:
             stmts.append(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
@@ -1345,6 +1501,22 @@ class PostgresV1Store:
                 CREATE INDEX IF NOT EXISTS idx_usage_ledger_skill_created
                 ON {usage_tbl} (skill_id, created_at DESC)
                 """,
+                f"""
+                CREATE TABLE IF NOT EXISTS {notify_tbl} (
+                    employee_id TEXT NOT NULL,
+                    channel_type TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    name TEXT NOT NULL DEFAULT '',
+                    webhook_url_enc TEXT NOT NULL,
+                    webhook_secret_enc TEXT NOT NULL,
+                    webhook_masked TEXT NOT NULL,
+                    last_tested_at TEXT,
+                    last_test_status TEXT,
+                    last_test_message TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (employee_id, channel_type)
+                )
+                """,
             ]
         )
         return [stmt.strip() for stmt in stmts]
@@ -1365,6 +1537,7 @@ class PostgresV1Store:
                 if "usage_json" not in cols:
                     conn.execute(text("ALTER TABLE turns ADD COLUMN usage_json TEXT"))
         self._usage_schema_checked = True
+        self._notify_schema_checked = True
 
     def ensure_usage_schema(self) -> bool:
         """Idempotently ensure ``turns.usage_json`` and ``usage_ledger`` exist when ``turns`` is already initialized."""
@@ -1445,6 +1618,51 @@ class PostgresV1Store:
                 return
             self.ensure_usage_schema()
             self._usage_schema_checked = True
+
+    def ensure_notifications_schema(self) -> bool:
+        """Idempotently ensure ``notification_channels`` exists on live schema."""
+        if not hasattr(self._engine, "begin"):
+            return False
+        notify_tbl = self._table("notification_channels")
+        try:
+            with self._tx() as conn:
+                conn.execute(
+                    text(
+                        f"""
+                        CREATE TABLE IF NOT EXISTS {notify_tbl} (
+                            employee_id TEXT NOT NULL,
+                            channel_type TEXT NOT NULL,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            name TEXT NOT NULL DEFAULT '',
+                            webhook_url_enc TEXT NOT NULL,
+                            webhook_secret_enc TEXT NOT NULL,
+                            webhook_masked TEXT NOT NULL,
+                            last_tested_at TEXT,
+                            last_test_status TEXT,
+                            last_test_message TEXT,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (employee_id, channel_type)
+                        )
+                        """
+                    )
+                )
+            return True
+        except Exception:
+            logger.warning(
+                "Incremental notification_channels schema ensure on %s skipped or lacked DDL privilege",
+                notify_tbl,
+                exc_info=True,
+            )
+            return False
+
+    def _ensure_notifications_schema_once(self) -> None:
+        if self._notify_schema_checked:
+            return
+        with self._notify_schema_lock:
+            if self._notify_schema_checked:
+                return
+            self.ensure_notifications_schema()
+            self._notify_schema_checked = True
 
     @contextmanager
     def _tx(self) -> Iterator[Connection]:
@@ -2293,6 +2511,141 @@ class PostgresV1Store:
                 for r in skill_rows
             ],
         }
+
+    def get_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> dict[str, Any] | None:
+        self._ensure_notifications_schema_once()
+        notify_tbl = self._table("notification_channels")
+        with self._read_conn() as conn:
+            row = (
+                conn.execute(
+                    text(
+                        f"""
+                        SELECT employee_id, channel_type, enabled, name, webhook_url_enc,
+                               webhook_secret_enc, webhook_masked, last_tested_at,
+                               last_test_status, last_test_message, updated_at
+                        FROM {notify_tbl}
+                        WHERE employee_id = :employee_id AND channel_type = :channel_type
+                        """
+                    ),
+                    {"employee_id": employee_id, "channel_type": channel_type},
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        return {
+            "employee_id": str(row["employee_id"]),
+            "channel_type": str(row["channel_type"]),
+            "enabled": bool(row["enabled"]),
+            "name": str(row["name"] or ""),
+            "webhook_url_enc": str(row["webhook_url_enc"]),
+            "webhook_secret_enc": str(row["webhook_secret_enc"]),
+            "webhook_masked": str(row["webhook_masked"]),
+            "last_tested_at": row["last_tested_at"],
+            "last_test_status": row["last_test_status"],
+            "last_test_message": row["last_test_message"],
+            "updated_at": _coerce_timestamp(row["updated_at"]),
+        }
+
+    def upsert_notification_channel(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        enabled: bool = True,
+        name: str = "",
+        webhook_url_enc: str,
+        webhook_secret_enc: str,
+        webhook_masked: str,
+        updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        self._ensure_notifications_schema_once()
+        notify_tbl = self._table("notification_channels")
+        now = _normalize_iso_utc(updated_at) if updated_at else _utc_now_iso()
+        with self._tx() as conn:
+            conn.execute(
+                text(
+                    f"""
+                    INSERT INTO {notify_tbl} (
+                        employee_id, channel_type, enabled, name, webhook_url_enc,
+                        webhook_secret_enc, webhook_masked, updated_at
+                    ) VALUES (
+                        :employee_id, :channel_type, :enabled, :name, :webhook_url_enc,
+                        :webhook_secret_enc, :webhook_masked, :updated_at
+                    )
+                    ON CONFLICT (employee_id, channel_type) DO UPDATE SET
+                        enabled = EXCLUDED.enabled,
+                        name = EXCLUDED.name,
+                        webhook_url_enc = EXCLUDED.webhook_url_enc,
+                        webhook_secret_enc = EXCLUDED.webhook_secret_enc,
+                        webhook_masked = EXCLUDED.webhook_masked,
+                        updated_at = EXCLUDED.updated_at
+                    """
+                ),
+                {
+                    "employee_id": employee_id,
+                    "channel_type": channel_type,
+                    "enabled": 1 if enabled else 0,
+                    "name": name,
+                    "webhook_url_enc": webhook_url_enc,
+                    "webhook_secret_enc": webhook_secret_enc,
+                    "webhook_masked": webhook_masked,
+                    "updated_at": now,
+                },
+            )
+        row = self.get_notification_channel(employee_id, channel_type)
+        assert row is not None
+        return row
+
+    def update_notification_test_result(
+        self,
+        *,
+        employee_id: str,
+        channel_type: str = "feishu",
+        tested_at: str,
+        status: str,
+        message: str,
+    ) -> dict[str, Any] | None:
+        self._ensure_notifications_schema_once()
+        notify_tbl = self._table("notification_channels")
+        norm_ts = _normalize_iso_utc(tested_at)
+        with self._tx() as conn:
+            conn.execute(
+                text(
+                    f"""
+                    UPDATE {notify_tbl}
+                    SET last_tested_at = :tested_at,
+                        last_test_status = :status,
+                        last_test_message = :message
+                    WHERE employee_id = :employee_id AND channel_type = :channel_type
+                    """
+                ),
+                {
+                    "tested_at": norm_ts,
+                    "status": status,
+                    "message": message,
+                    "employee_id": employee_id,
+                    "channel_type": channel_type,
+                },
+            )
+        return self.get_notification_channel(employee_id, channel_type)
+
+    def delete_notification_channel(
+        self, employee_id: str, channel_type: str = "feishu"
+    ) -> bool:
+        self._ensure_notifications_schema_once()
+        notify_tbl = self._table("notification_channels")
+        with self._tx() as conn:
+            res = conn.execute(
+                text(
+                    f"DELETE FROM {notify_tbl} WHERE employee_id = :employee_id AND channel_type = :channel_type"
+                ),
+                {"employee_id": employee_id, "channel_type": channel_type},
+            )
+            return int(res.rowcount or 0) > 0
 
 
 def create_v1_store(

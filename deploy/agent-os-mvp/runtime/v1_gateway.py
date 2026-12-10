@@ -54,6 +54,11 @@ except ImportError:  # pragma: no cover - optional when skill_loader is absent
     _SKILL_EXECUTION_CONTEXT = None  # type: ignore[assignment]
 from agno.db.sqlite import SqliteDb
 from v1_datasources import DATASOURCES_BY_ID, DataSourceService
+from v1_notifications import (
+    FeishuDeliveryError,
+    NotificationInputError,
+    NotificationService,
+)
 from v1_scheduler import (
     DEFAULT_MIN_INTERVAL_MINUTES,
     DEFAULT_SCHEDULE_TIMEZONE,
@@ -282,6 +287,13 @@ def _describe_tool_progress(tool_name: str, tool_args: Any) -> tuple[str, str]:
         if action in ("list_watchlist", "manage_watchlist"):
             return "script", "正在读取或更新竞品监控清单"
         return "script", "正在采集竞品指标并写入轻量监控库"
+    if name == "run_amazon_listing_monitor":
+        action = str(args.get("action") or "inspect").strip()
+        if action == "query_history":
+            return "script", "正在检索历史 Listing 巡检记录与告警趋势"
+        if action in ("list_watchlist", "manage_watchlist"):
+            return "script", "正在读取或更新常态化巡检清单"
+        return "script", "正在执行多源 Listing 健康巡检与异常核验"
     if name == "run_profit_margin_calc":
         return "script", "正在测算单品毛利与盈亏平衡指标"
     if name == "calculate_expression":
@@ -632,6 +644,7 @@ def create_v1_app(
     auth_config: dict[str, Any] | AuthConfig | None = None,
     datasource_config_provider: Callable[[], Mapping[str, Any]] | None = None,
     datasource_service: DataSourceService | None = None,
+    notification_service: NotificationService | None = None,
     schedule_db: Any | None = None,
     schedule_poll_interval_sec: float = 15.0,
     schedule_min_interval_minutes: int = DEFAULT_MIN_INTERVAL_MINUTES,
@@ -690,6 +703,14 @@ def create_v1_app(
     )
     if getattr(active_datasources, "_durable_usage_provider", None) is None:
         active_datasources._durable_usage_provider = _durable_datasource_month_usage
+    active_notifications: NotificationService = (
+        notification_service
+        if notification_service is not None
+        else NotificationService(
+            store=active_store,
+            config_provider=datasource_config_provider,
+        )
+    )
     active_schedule_db = (
         schedule_db
         if schedule_db is not None
@@ -1234,6 +1255,9 @@ def create_v1_app(
                     "employee_id": employee_id,
                     "default_datasource": effective_ds,
                     "on_datasource_usage": _on_datasource_usage,
+                    "feishu_webhook": active_notifications.resolve_runtime_feishu_credentials(
+                        employee_id
+                    ),
                 }
             )
             if _SKILL_EXECUTION_CONTEXT is not None
@@ -2548,6 +2572,81 @@ def create_v1_app(
             return _error_response(422, "invalid_input", "Invalid limit")
         runs = active_schedules.list_runs(identity.employee_id, schedule_id, limit=limit)
         return JSONResponse({"runs": runs}, headers=_NO_STORE_HEADERS)
+
+    @app.get("/v1/notifications/feishu")
+    async def get_feishu_notification(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        status_obj = active_notifications.get_feishu_status(identity.employee_id)
+        return JSONResponse({"feishu": status_obj}, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.put("/v1/notifications/feishu")
+    async def save_feishu_notification(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        try:
+            body = await request.json()
+        except Exception:
+            return _error_response(400, "invalid_input", "Invalid JSON body", headers=_NO_STORE_HEADERS)
+        if not isinstance(body, dict):
+            return _error_response(400, "invalid_input", "Request body must be an object", headers=_NO_STORE_HEADERS)
+        try:
+            saved = active_notifications.save_feishu_config(
+                identity.employee_id,
+                name=body.get("name"),
+                enabled=body.get("enabled"),
+                webhook_url=body.get("webhook_url"),
+                webhook_secret=body.get("webhook_secret"),
+            )
+        except NotificationInputError as exc:
+            return _error_response(
+                422,
+                "invalid_input",
+                exc.message,
+                field=exc.field,
+                headers=_NO_STORE_HEADERS,
+            )
+        return JSONResponse({"feishu": saved}, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.delete("/v1/notifications/feishu")
+    async def delete_feishu_notification(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        cleared = active_notifications.delete_feishu_config(identity.employee_id)
+        return JSONResponse({"feishu": cleared}, status_code=200, headers=_NO_STORE_HEADERS)
+
+    @app.post("/v1/notifications/feishu/test")
+    async def test_feishu_notification(request: Request) -> Response:
+        identity, denied = await _authenticate(request)
+        if denied is not None or identity is None:
+            return denied or _error_response(401, "unauthenticated", "Missing bearer token")
+        label = (identity.display_name or identity.employee_id).strip()
+        try:
+            tested = await asyncio.to_thread(
+                active_notifications.test_feishu_config,
+                identity.employee_id,
+                employee_label=label,
+            )
+        except NotificationInputError as exc:
+            return _error_response(
+                422,
+                "invalid_input",
+                exc.message,
+                field=exc.field,
+                headers=_NO_STORE_HEADERS,
+            )
+        except FeishuDeliveryError as exc:
+            return _error_response(
+                502,
+                "unavailable",
+                str(exc),
+                retryable=True,
+                headers=_NO_STORE_HEADERS,
+            )
+        return JSONResponse({"feishu": tested}, status_code=200, headers=_NO_STORE_HEADERS)
 
     @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def catch_all_not_found(full_path: str) -> Response:

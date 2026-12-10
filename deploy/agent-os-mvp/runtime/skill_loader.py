@@ -308,6 +308,13 @@ def _make_python_tool(
             exec_env["COMPANY_EMPLOYEE_ID"] = str(exec_ctx["employee_id"])
         if exec_ctx.get("default_datasource"):
             exec_env["COMPANY_DEFAULT_DATASOURCE"] = str(exec_ctx["default_datasource"])
+        feishu_ctx = exec_ctx.get("feishu_webhook")
+        if isinstance(feishu_ctx, dict):
+            if feishu_ctx.get("webhook_url") and feishu_ctx.get("webhook_secret"):
+                exec_env["COMPANY_FEISHU_WEBHOOK_URL"] = str(feishu_ctx["webhook_url"])
+                exec_env["COMPANY_FEISHU_WEBHOOK_SECRET"] = str(feishu_ctx["webhook_secret"])
+                if feishu_ctx.get("channel_name"):
+                    exec_env["COMPANY_FEISHU_CHANNEL_NAME"] = str(feishu_ctx["channel_name"])
         returncode, raw_stdout, raw_stderr = _run_script_subprocess(
             script_path=script_path,
             payload=payload,
@@ -327,9 +334,16 @@ def _make_python_tool(
         if callable(on_usage):
             try:
                 parsed_out = json.loads(stdout)
-                usage = parsed_out.get("datasource_usage") if isinstance(parsed_out, dict) else None
-                if isinstance(usage, dict) and usage.get("source"):
-                    on_usage(usage)
+                if isinstance(parsed_out, dict):
+                    usages = parsed_out.get("datasource_usages")
+                    if isinstance(usages, list):
+                        for item in usages:
+                            if isinstance(item, dict) and item.get("source"):
+                                on_usage(item)
+                    else:
+                        usage = parsed_out.get("datasource_usage")
+                        if isinstance(usage, dict) and usage.get("source"):
+                            on_usage(usage)
             except Exception:
                 pass
         return stdout
